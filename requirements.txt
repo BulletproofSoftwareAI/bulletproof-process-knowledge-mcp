@@ -1,0 +1,37 @@
+# Direct dependencies, pinned for reproducible builds.
+#
+# Previously these were unpinned `>=` floors with no upper bound, so every
+# `pip install` resolved a different, unaudited dependency tree. That made
+# vulnerability scanning meaningless: a hosted scanner and a fresh local
+# resolution reported different findings because they were different software.
+#
+# Embeddings use fastembed (ONNX runtime) rather than sentence-transformers.
+# sentence-transformers pulls torch + transformers, which carried 13 findings
+# (8 HIGH / 5 MEDIUM) with fixedIn: NONE — inherent pickle/model-loading risks
+# present in the newest releases. fastembed produces numerically identical
+# vectors for the same model (cosine 1.00000000, max|delta| 1.3e-07), so
+# existing Qdrant collections remain compatible with no re-indexing.
+#
+# Transitive dependencies are pinned, with sha256 hashes, in requirements.lock.txt.
+# For a byte-identical environment, install from the lockfile instead:
+#     pip install --require-hashes --only-binary :all: -r requirements.lock.txt
+#
+# To upgrade: change a pin here, then regenerate the lockfile with uv
+# (https://docs.astral.sh/uv/). Do NOT use `pip freeze`: it drops the hashes
+# that CI and the Dockerfile require (--require-hashes).
+#     uv pip compile requirements.txt -c requirements.lock.txt --generate-hashes \
+#       --python-version 3.12 --python-platform x86_64-manylinux_2_28 \
+#       -o requirements.lock.txt
+# `-c requirements.lock.txt` keeps every other transitive pin where it is; to
+# move one, edit its pin in the lock (or drop `-c` for a full re-resolve), and
+# then run trivy on the result. Run with the current lock unchanged, the
+# command reproduces it pin-for-pin and hash-for-hash (checked 2026-10-29,
+# uv 0.9.26). It rewrites every comment in the lock, the header and each
+# package's `# via` annotations, so only the pin and hash lines are expected
+# to match; restore the header comments afterwards.
+
+mcp==1.30.0
+qdrant-client[fastembed]==1.20.0
+pydantic==2.13.4
+pyyaml==6.0.3
+requests==2.34.2

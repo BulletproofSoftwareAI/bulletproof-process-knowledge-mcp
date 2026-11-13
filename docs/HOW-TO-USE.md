@@ -196,7 +196,7 @@ python server.py validate '{
 | Response | Meaning |
 |----------|---------|
 | `{"error":"invalid_arguments","detail":[...]}` | Pydantic rejected the input; `detail` lists field errors. |
-| `{"error":"backend_unavailable","message":"..."}` | Qdrant call failed (network, auth, missing collection). Message is truncated to 200 chars — no stack trace is leaked. |
+| `{"error":"backend_unavailable"}` | Qdrant call failed (network, auth, missing collection). The cause is in the server log only; nothing from the exception is returned. |
 | `{"error":"unknown_tool","name":"..."}` | The dispatched tool name is not one of the three. |
 | `{"error":"internal_error"}` | An unexpected exception; the traceback is logged server-side only. |
 

@@ -1,4 +1,6 @@
-FROM python:3.12-slim
+# Pinned by digest: the python:3.12-slim build of 2026-10-28 (Python 3.12.16, Debian 13).
+# To move it, take the new index digest of the tag and check the build's date first.
+FROM python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
 
 WORKDIR /app
 

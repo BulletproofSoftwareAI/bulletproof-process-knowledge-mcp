@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import re
 import secrets
 import sys
 import uuid
@@ -664,3 +665,20 @@ class TestBackendErrorDetailStaysInTheLog:
             out = server.tool_process_lookup({"id": "SEC-CIS-001"})
         assert out == {"error": "backend_unavailable"}
         assert detail in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Base image pin (2026-11-13 triage, row 14)
+# ---------------------------------------------------------------------------
+
+
+class TestDockerfileBaseImagePinned:
+    """Every image the Dockerfile builds FROM names a digest, so a rebuild cannot
+    pick up a different base because the tag moved."""
+
+    def test_every_from_names_a_sha256_digest(self):
+        lines = (REPO_ROOT / "Dockerfile").read_text().splitlines()
+        images = [line.split()[1] for line in lines if line.upper().startswith("FROM ")]
+        assert images, "no FROM line found"
+        for image in images:
+            assert re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", image), f"FROM {image} has no digest"

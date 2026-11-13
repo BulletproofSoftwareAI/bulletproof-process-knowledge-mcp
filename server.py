@@ -259,10 +259,10 @@ def tool_process_query(raw: dict) -> dict:
         return {"error": "invalid_arguments", "detail": e.errors()}
     try:
         hits = q_search(args.query, args.domain, args.limit)
-    except Exception as exc:
+    except Exception:
         audit("process_query", raw, "backend_error")
         logger.exception("q_search failed")
-        return {"error": "backend_unavailable", "message": str(exc)[:200]}
+        return {"error": "backend_unavailable"}
 
     results = []
     for h in hits:
@@ -290,10 +290,10 @@ def tool_process_lookup(raw: dict) -> dict:
         return {"error": "invalid_arguments", "detail": e.errors()}
     try:
         rec = q_lookup(args.id, args.domain)
-    except Exception as exc:
+    except Exception:
         audit("process_lookup", raw, "backend_error")
         logger.exception("q_lookup failed")
-        return {"error": "backend_unavailable", "message": str(exc)[:200]}
+        return {"error": "backend_unavailable"}
 
     if rec is None:
         audit("process_lookup", raw, "not_found")

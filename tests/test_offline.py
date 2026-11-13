@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
+import secrets
 import sys
 import uuid
 from pathlib import Path
@@ -619,3 +621,46 @@ class TestIngestCollectionCreation:
         with pytest.raises(SystemExit) as exc:
             ingest.create_collection(recreate=False)
         assert "payload index" in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# Backend error detail (2026-11-13 triage, row 12)
+# ---------------------------------------------------------------------------
+
+
+class TestBackendErrorDetailStaysInTheLog:
+    """A backend failure answers the constant `backend_unavailable`.
+
+    The exception text (the Qdrant host and port, the request path, sometimes a
+    response body) used to be returned to the MCP caller as `message`. It now
+    goes to the server log only.
+    """
+
+    @pytest.fixture
+    def detail(self):
+        return f"HTTPConnectionPool(host='10.20.30.40', port=6333): refused {secrets.token_hex(8)}"
+
+    @pytest.fixture(autouse=True)
+    def _no_audit_bus(self, server, monkeypatch):
+        monkeypatch.setattr(server.Config, "AUDIT_BUS_URL", None, raising=False)
+
+    @staticmethod
+    def _failing(detail):
+        def boom(*args, **kwargs):
+            raise RuntimeError(detail)
+
+        return boom
+
+    def test_process_query_returns_no_exception_text(self, server, monkeypatch, caplog, detail):
+        monkeypatch.setattr(server, "q_search", self._failing(detail))
+        with caplog.at_level(logging.ERROR, logger="process-knowledge-mcp"):
+            out = server.tool_process_query({"query": "anything"})
+        assert out == {"error": "backend_unavailable"}
+        assert detail in caplog.text  # the operator still gets the cause
+
+    def test_process_lookup_returns_no_exception_text(self, server, monkeypatch, caplog, detail):
+        monkeypatch.setattr(server, "q_lookup", self._failing(detail))
+        with caplog.at_level(logging.ERROR, logger="process-knowledge-mcp"):
+            out = server.tool_process_lookup({"id": "SEC-CIS-001"})
+        assert out == {"error": "backend_unavailable"}
+        assert detail in caplog.text

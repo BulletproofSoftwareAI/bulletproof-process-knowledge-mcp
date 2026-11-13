@@ -87,8 +87,8 @@ your MCP host configuration or container environment, not on the command line.
   ≤ 50,000 chars as JSON).
 - **Error sanitization** — internal exceptions become typed error responses
   (`backend_unavailable`, or `internal_error` for anything unexpected);
-  backend error messages are truncated to 200 characters and stack traces are
-  logged server-side, never returned to the caller.
+  backend error messages and stack traces are logged server-side, never
+  returned to the caller.
 - **Non-root container** — the Docker image runs as `appuser` (UID 10001).
 - **Graceful degradation** — if Qdrant is unreachable, `process_validate` still
   performs schema validation and simply returns no duplicate suggestions. This

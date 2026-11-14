@@ -5,6 +5,49 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## 1.0.4 — 2026-11-14
+
+### Security
+- **Triage row 12: `process_query` and `process_lookup` returned the first 200
+  characters of the backend exception to the MCP caller** (#3). The response is
+  now the constant `{"error": "backend_unavailable"}`; the exception and
+  traceback still go to the server log (`q_search failed` / `q_lookup failed`).
+- **Behaviour change:** the `message` field is gone from the
+  `backend_unavailable` response. A client that showed it to diagnose a wrong
+  `QDRANT_URL` now has to read the server log. `docs/HOW-TO-USE.md` and
+  `SECURITY.md` are updated.
+- **Triage row 14: the base image was not pinned by digest** (#3). The
+  `Dockerfile` now names the `python:3.12-slim` build of 2026-10-28 (Python
+  3.12.16, Debian 13) by digest.
+- **Behaviour change:** rebuilding the image no longer picks up a newer Python
+  build by itself; that now takes a digest change in the Dockerfile. Debian
+  package fixes still arrive on every rebuild (`apt-get upgrade` in the
+  Dockerfile). CI does not build the image; it was built on linux/arm64 only,
+  the amd64 build was not run.
+- Not changed: `process_validate` swallows a backend failure during duplicate
+  detection without logging it. It returns nothing from the exception, so it
+  is not part of row 12.
+- New tests in `tests/test_offline.py`: `TestBackendErrorDetailStaysInTheLog`
+  (2 cases) and `TestDockerfileBaseImagePinned` (1 case).
+
+### CI
+- **CodeQL is skipped, not failed, while code scanning is unavailable** (#1).
+  Code scanning needs a public repository or Advanced Security. A gate job asks
+  the API whether the repository is private and the analysis is skipped while
+  it is; it starts by itself once the repository is public. The repository
+  variable `CODEQL_ON_PRIVATE=true` forces it on.
+- **The `ci` job and the CodeQL gate job run on the organization's self-hosted
+  runner when the repository variable `BP_RUNNER_LINUX` is set**, and on
+  `ubuntu-latest` when it is not (#2). Deleting the variable returns CI to
+  GitHub-hosted runners. The CodeQL `analyze` job stays GitHub-hosted. The
+  runner is aarch64: the hash-locked install of the unchanged
+  `requirements.lock.txt` succeeds there with aarch64 wheels. The
+  GitHub-hosted fallback was not exercised.
+
+### Documentation
+- **SBOM.** No dependency changed. The CycloneDX root component version is
+  1.0.4; the component list is the 1.0.3 one.
+
 ## 1.0.3 — 2026-11-04
 
 ### Fixed

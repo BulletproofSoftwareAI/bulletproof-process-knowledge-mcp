@@ -11,7 +11,10 @@
 - **A Qdrant instance** reachable over HTTP REST with a `process_knowledge`
   collection populated with 384-dimension vectors.
 - On first run the server downloads the `sentence-transformers/all-MiniLM-L6-v2`
-  model (~90 MB). The Docker image pre-bakes it at build time.
+  model (~90 MB). The Docker image pre-bakes it at build time. For a host or
+  image with no network at run time, fetch it once with
+  `python fetch_model.py --dest DIR` and set `EMBEDDING_MODEL_DIR=DIR`
+  (see [ADMINISTRATOR.md](ADMINISTRATOR.md#running-with-no-network)).
 
 ## Option A — Local (stdio)
 

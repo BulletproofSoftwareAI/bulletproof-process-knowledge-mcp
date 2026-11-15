@@ -12,7 +12,9 @@ class at import time (`server.py`).
 |---------|---------|---------|
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant HTTP REST base URL. (The Docker image overrides this to `http://qdrant:6333`.) |
 | `QDRANT_API_KEY` | _(none)_ | Sent as the `api-key` header on every Qdrant request when set. |
+| `QDRANT_API_KEY_FILE` | _(none)_ | Read the key from this file instead of `QDRANT_API_KEY`; setting both is an error. See [Credentials from files](#credentials-from-files). |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Model served by `fastembed` (ONNX) to embed queries, 384-dim. The value is the HuggingFace model identifier and is unchanged from the previous sentence-transformers implementation — existing collections stay compatible. `ingest.py` measures the vector size from the model when it creates the collection; the server and `ingest.py` must use the same model. |
+| `EMBEDDING_MODEL_DIR` | _(none)_ | Absolute path of a directory holding the `EMBEDDING_MODEL` files. When set, the model is loaded from it and never downloaded; a missing or incomplete directory stops the server at start. See [Running with no network](#running-with-no-network). |
 | `SCHEMA_PATH` | `/knowledge/_schema.yaml` | YAML schema used by `process_validate`. |
 | `KNOWLEDGE_ROOT` | `examples/knowledge` | Read by `ingest.py` only, as the default for `--knowledge-root`. The server ignores it. |
 | `AUDIT_BUS_URL` | _(none)_ | If set, tool invocations are POSTed here as audit events. |
@@ -55,6 +57,121 @@ and schema live in [`examples/knowledge/`](../examples/knowledge/). The
 offline test suite asserts that `ingest.py` derives point ids identically to
 this server, so the two cannot silently drift apart.
 
+## Running with no network
+
+By default `fastembed` downloads the embedding model from Hugging Face on
+first use and caches it (in `FASTEMBED_CACHE_PATH`, else `fastembed_cache` in
+the system temp directory). For a container with no internet access, ship the
+model in the image instead and point `EMBEDDING_MODEL_DIR` at it.
+
+### Fetch the model at image build time
+
+[`fetch_model.py`](../fetch_model.py) downloads exactly the files listed in
+[`model-manifest.json`](../model-manifest.json) and checks each one's size and
+SHA-256 against it. The committed manifest pins
+`sentence-transformers/all-MiniLM-L6-v2` to commit
+`d13954661f83248295ba75c1ed411eef3b7b936e` of `Qdrant/all-MiniLM-L6-v2-onnx`:
+
+| File | Bytes |
+|------|------:|
+| `config.json` | 650 |
+| `model.onnx` | 90,387,630 |
+| `special_tokens_map.json` | 695 |
+| `tokenizer.json` | 711,649 |
+| `tokenizer_config.json` | 1,412 |
+| **Total** | **91,102,036 (86.9 MiB)** |
+
+```dockerfile
+COPY fetch_model.py model-manifest.json /app/
+RUN python -I /app/fetch_model.py --dest /opt/model
+ENV EMBEDDING_MODEL_DIR=/opt/model
+```
+
+`--dest DIR` requires that `DIR` does not exist yet. It downloads into a
+staging directory beside it, refuses any file whose size or digest differs
+(a download larger than the manifest says is cut off), refuses a redirect to a
+non-https URL, makes the result read-only (files `0444`, directory `0555`) and
+only then renames it to `DIR`; on failure nothing is left behind. It sends no
+credentials: no Hugging Face token, and `~/.netrc` is never consulted. The
+only environment settings it honours are `HTTPS_PROXY` and
+`REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`.
+
+### Verify at start
+
+```bash
+python -I /app/fetch_model.py --verify /opt/model
+```
+
+Exit status 0 only when the directory holds exactly the manifest's files —
+regular files, not symlinks — with matching sizes and SHA-256 digests. Any
+extra entry (hidden files and subdirectories included), missing file or
+mismatch prints one line per problem to stderr and exits 1; an invalid
+manifest exits 2. `--verify` uses the standard library only. It reads all
+87 MiB, so it costs a fraction of a second to a few seconds at start.
+
+### What the server checks itself
+
+With `EMBEDDING_MODEL_DIR` set, the server and `ingest.py`:
+
+- require an absolute path to a real directory (not a symlink) holding the
+  model file `fastembed` names for `EMBEDDING_MODEL` plus `config.json`,
+  `special_tokens_map.json`, `tokenizer.json` and `tokenizer_config.json`, as
+  non-empty regular files. They check presence, not digests; digests are
+  `--verify`'s job;
+- load the model with `fastembed`'s own `specific_model_path`, which skips the
+  download step entirely, with `local_files_only=True`, and with the directory
+  as `cache_dir`, so `fastembed` creates no cache directory of its own;
+- set `HF_HUB_OFFLINE=1` and `HF_HUB_DISABLE_TELEMETRY=1` before importing
+  `fastembed`, as defence in depth (and switch the `huggingface_hub` constants
+  if it was already imported, since it reads them once at import).
+
+The server loads the model at start, so a missing, incomplete or unloadable
+directory logs `configuration error: EMBEDDING_MODEL_DIR: ...` and exits with
+status 2 before it serves. `ingest.py` does the same before its first Qdrant
+request; `--dry-run` does not load the model. `EMBEDDING_MODEL` must name the
+model whose files are in the directory.
+
+### Read-only root filesystem
+
+With `EMBEDDING_MODEL_DIR` set, the stdio server needs no writable path: it
+was run with `docker run --read-only --network none --cap-drop ALL` and
+answered `initialize`, `tools/list` and `process_query` (which embedded the
+query and then reported `backend_unavailable`, as there was no Qdrant to
+reach). Python skips writing bytecode caches when it cannot.
+
+Without `EMBEDDING_MODEL_DIR`, a read-only root fails at the first embed with
+`No usable temporary directory found`: `fastembed` creates its cache under the
+system temp directory. Point `FASTEMBED_CACHE_PATH` (and, for anything else
+that uses `tempfile`, `TMPDIR`) at a writable volume in that case.
+`huggingface_hub` would also write under `HF_HOME` (default
+`~/.cache/huggingface`) when it downloads.
+
+## Credentials from files
+
+`QDRANT_API_KEY` is the only credential the server and `ingest.py` read. To
+supply it as a mounted secret, set `QDRANT_API_KEY_FILE` to the file's path
+instead. The file is opened once, with `O_NOFOLLOW` and `O_NONBLOCK`, and
+checked on the open descriptor; it must be:
+
+- a regular file, not a symlink, FIFO or directory;
+- at most 4096 bytes;
+- inaccessible to other users (no bit of `0o007`) and not group- or
+  other-writable (no bit of `0o022`). Group read is allowed, so `0400`,
+  `0440`, `0600` and `0640` all work and a secret can be shared through a group;
+- one line of UTF-8: one trailing newline (LF or CRLF) is stripped, and the
+  rest must have no control characters or surrounding whitespace.
+
+Setting both `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` is an error; an empty
+value counts as unset for either. A platform without `O_NOFOLLOW` is refused.
+Any problem logs `configuration error: QDRANT_API_KEY_FILE: ...` and the
+server exits with status 2 at start (`ingest.py` returns 2, `--dry-run`
+included); a request attempted anyway fails instead of going out without the
+key. Messages name the variable and the path, never the value.
+
+Kubernetes secret volumes present each key as a symlink (`key -> ..data/key`);
+point `QDRANT_API_KEY_FILE` at the resolved file (`..data/key`), or mount with
+`subPath`, since the symlink itself is refused.
+
 ## Audit events (optional)
 
 When `AUDIT_BUS_URL` is set, every tool call POSTs a JSON event:
@@ -89,7 +206,8 @@ sensitive text in `query`/`candidate`, that text reaches the audit bus. Point
 - **No caller auth:** MCP stdio trusts the launching host. This server performs
   no authentication of MCP callers — do not expose it directly to untrusted
   networks. Secure the transport/host boundary at the deployment layer.
-- **Secrets:** `QDRANT_API_KEY` is read from the environment and never logged.
+- **Secrets:** `QDRANT_API_KEY` is read from the environment, or from the file
+  `QDRANT_API_KEY_FILE` names, and never logged.
 
 ## Operations
 
@@ -119,6 +237,8 @@ traceback server-side via `logger.exception`.
 |---------|--------------|--------|
 | `backend_unavailable` on every call | Wrong `QDRANT_URL`, Qdrant down, or missing collection | Verify URL/port; confirm `process_knowledge` exists in Qdrant. |
 | First request hangs for ~30s+ | Embedding model downloading on demand (local install) | Pre-warm with any `query` call, or use the Docker image (model pre-baked). |
+| `configuration error: EMBEDDING_MODEL_DIR: ...` and exit 2 at start | Directory missing, not absolute, a symlink, or missing a model file | Run `python fetch_model.py --verify DIR`; refetch with `--dest` into a new directory. |
+| `configuration error: QDRANT_API_KEY_FILE: ...` and exit 2 at start | Key file missing, a symlink, readable by other users, group-writable, empty, or both `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` set | The message says which; e.g. `chmod 0440` the file and set only one of the two variables. |
 | `process_validate` reports `Unknown knowledge_type` | Schema not mounted / wrong `SCHEMA_PATH` | Mount `_schema.yaml` and point `SCHEMA_PATH` at it. |
 | `process_validate` never flags duplicates | Backend down (duplicate search is skipped silently) or `DUPLICATE_THRESHOLD` too high | Confirm Qdrant reachable; lower the threshold if needed. |
 | `MCP SDK not installed` on startup | `mcp` package missing | `pip install -r requirements.txt`. CLI test mode works without it. |

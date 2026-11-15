@@ -78,7 +78,24 @@ response.
 ### Secrets
 
 `QDRANT_API_KEY` is read from the environment and never logged. Supply it via
-your MCP host configuration or container environment, not on the command line.
+your MCP host configuration or container environment, not on the command line,
+or as a mounted secret file named by `QDRANT_API_KEY_FILE`. That file is
+opened once with `O_NOFOLLOW` and `O_NONBLOCK` and refused unless it is a
+regular file of at most 4096 bytes with no permission bit for other users and
+no group write (group read is allowed). Setting both variables is an error.
+Errors name the variable and path, never the value. Details:
+[ADMINISTRATOR.md](docs/ADMINISTRATOR.md#credentials-from-files).
+
+### Embedding model supply chain
+
+By default `fastembed` downloads the model from Hugging Face on first use, at
+the repository's current revision, with no pinned digest. For a pinned,
+offline model, `fetch_model.py --dest DIR`
+downloads it at image build time and checks every file against the SHA-256
+digests in the committed `model-manifest.json` (a specific commit of the
+Hugging Face repository); `fetch_model.py --verify DIR` re-checks the
+directory, and `EMBEDDING_MODEL_DIR=DIR` makes the server and `ingest.py` load
+it without any network request.
 
 ### Existing hardening
 

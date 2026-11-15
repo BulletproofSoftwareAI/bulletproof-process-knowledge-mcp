@@ -5,6 +5,50 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## Unreleased
+
+Everything here is opt-in: with none of the new settings, behaviour is
+unchanged. No dependency, pin or version changed.
+
+### Added
+- **`EMBEDDING_MODEL_DIR`: load the embedding model from a directory, with no
+  network request.** For containers with no internet access. The server and
+  `ingest.py` load `EMBEDDING_MODEL` with `fastembed`'s `specific_model_path`
+  (which skips the download step), `local_files_only=True` and the directory
+  as `cache_dir`, and set `HF_HUB_OFFLINE=1` and `HF_HUB_DISABLE_TELEMETRY=1`
+  first. The path must be absolute and a real directory holding the model
+  file, `config.json`, `special_tokens_map.json`, `tokenizer.json` and
+  `tokenizer_config.json` as non-empty regular files; otherwise the server
+  logs `configuration error: EMBEDDING_MODEL_DIR: ...` and exits 2 at start,
+  and `ingest.py` returns 2 before its first Qdrant request.
+- **`fetch_model.py` and `model-manifest.json`.** `--dest DIR` downloads the
+  model at image build time and checks every file's size and SHA-256 against
+  the committed manifest, which pins `sentence-transformers/all-MiniLM-L6-v2`
+  to commit `d13954661f83248295ba75c1ed411eef3b7b936e` of
+  `Qdrant/all-MiniLM-L6-v2-onnx`: five files, 91,102,036 bytes (86.9 MiB).
+  `--verify DIR` exits 0 only when the directory holds exactly those files
+  (an extra file fails). `--generate-manifest FILE --revision COMMIT` is the
+  maintainer step that writes a new manifest.
+- **`QDRANT_API_KEY_FILE`: read the Qdrant key from a file.** Opened once with
+  `O_NOFOLLOW` and `O_NONBLOCK`; refused unless it is a regular file of at
+  most 4096 bytes with no permission bit for other users and no group write
+  (group read is allowed). One trailing newline is stripped. Setting both
+  `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` is an error. A bad file stops
+  the server at start (exit 2) and `ingest.py` (return 2); errors name the
+  variable, never the value.
+
+### Documentation
+- `docs/ADMINISTRATOR.md`: new sections *Running with no network* (fetching,
+  verifying, read-only root filesystem, the cache variables to redirect when
+  the setting is not used) and *Credentials from files*.
+
+### Tests
+- `tests/test_offline_model.py`, `tests/test_fetch_model.py` and
+  `tests/test_secret_files.py`. Model loading is tested with a tiny ONNX model
+  the tests build, with socket connections blocked; one further test embeds
+  with the real model when `PK_TEST_REAL_MODEL_DIR` names a fetched directory
+  (skipped in CI).
+
 ## 1.0.4 — 2026-11-14
 
 ### Security

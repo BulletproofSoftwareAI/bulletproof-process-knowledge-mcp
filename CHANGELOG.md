@@ -27,12 +27,19 @@ unchanged. No dependency, pin or version changed.
   to commit `d13954661f83248295ba75c1ed411eef3b7b936e` of
   `Qdrant/all-MiniLM-L6-v2-onnx`: five files, 91,102,036 bytes (86.9 MiB).
   `--verify DIR` exits 0 only when the directory holds exactly those files
-  (an extra file fails). `--generate-manifest FILE --revision COMMIT` is the
+  (an extra file fails) and neither they nor the directory are group- or
+  other-writable. `--dest` follows redirects itself and refuses any hop that
+  is not https. The `Dockerfile` copies `fetch_model.py` and
+  `model-manifest.json` into `/app/` (root-owned), so
+  `python -I /app/fetch_model.py --verify "$EMBEDDING_MODEL_DIR"` runs in the
+  image; a deployment that sets `EMBEDDING_MODEL_DIR` must run it at start, and
+  the directory must not be writable by the service user. `--generate-manifest FILE --revision COMMIT` is the
   maintainer step that writes a new manifest.
 - **`QDRANT_API_KEY_FILE`: read the Qdrant key from a file.** Opened once with
   `O_NOFOLLOW` and `O_NONBLOCK`; refused unless it is a regular file of at
   most 4096 bytes with no permission bit for other users and no group write
-  (group read is allowed). One trailing newline is stripped. Setting both
+  (group read is allowed). One trailing newline is stripped; the rest must be
+  printable ASCII (a byte order mark is refused at start). Setting both
   `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` is an error. A bad file stops
   the server at start (exit 2) and `ingest.py` (return 2); errors name the
   variable, never the value.

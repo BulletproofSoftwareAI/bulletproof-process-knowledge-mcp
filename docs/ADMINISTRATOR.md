@@ -89,8 +89,8 @@ ENV EMBEDDING_MODEL_DIR=/opt/model
 
 `--dest DIR` requires that `DIR` does not exist yet. It downloads into a
 staging directory beside it, refuses any file whose size or digest differs
-(a download larger than the manifest says is cut off), refuses a redirect to a
-non-https URL, makes the result read-only (files `0444`, directory `0555`) and
+(a download larger than the manifest says is cut off), follows redirects
+itself and refuses any hop that is not https (at most 5 hops), makes the result read-only (files `0444`, directory `0555`) and
 only then renames it to `DIR`; on failure nothing is left behind. It sends no
 credentials: no Hugging Face token, and `~/.netrc` is never consulted. The
 only environment settings it honours are `HTTPS_PROXY` and
@@ -98,15 +98,27 @@ only environment settings it honours are `HTTPS_PROXY` and
 
 ### Verify at start
 
+The server itself only checks that the model files are present, not their
+digests. A deployment that sets `EMBEDDING_MODEL_DIR` must therefore run
+
 ```bash
-python -I /app/fetch_model.py --verify /opt/model
+python -I /app/fetch_model.py --verify "$EMBEDDING_MODEL_DIR"
 ```
 
+at every start, and after copying the directory anywhere, and must not start
+the server unless it exits 0. The directory and its files
+must not be writable by the service user (the user the server runs as): otherwise the
+service itself could change the model after it was verified. `fetch_model.py
+--dest` leaves them read-only (`0444`/`0555`); keep them owned by root (or
+another user) when building the image. The repo's `Dockerfile` copies
+`fetch_model.py` and `model-manifest.json` into `/app/`, owned by root, so the
+command is available in that image.
+
 Exit status 0 only when the directory holds exactly the manifest's files —
-regular files, not symlinks — with matching sizes and SHA-256 digests. Any
-extra entry (hidden files and subdirectories included), missing file or
-mismatch prints one line per problem to stderr and exits 1; an invalid
-manifest exits 2. `--verify` uses the standard library only. It reads all
+regular files, not symlinks, and neither they nor the directory group- or
+other-writable — with matching sizes and SHA-256 digests. Any extra entry
+(hidden files and subdirectories included), missing file or mismatch prints
+one line per problem to stderr and exits 1; an invalid manifest exits 2. `--verify` uses the standard library only. It reads all
 87 MiB, so it costs a fraction of a second to a few seconds at start.
 
 ### What the server checks itself
@@ -158,8 +170,9 @@ checked on the open descriptor; it must be:
 - inaccessible to other users (no bit of `0o007`) and not group- or
   other-writable (no bit of `0o022`). Group read is allowed, so `0400`,
   `0440`, `0600` and `0640` all work and a secret can be shared through a group;
-- one line of UTF-8: one trailing newline (LF or CRLF) is stripped, and the
-  rest must have no control characters or surrounding whitespace.
+- one line of printable ASCII: one trailing newline (LF or CRLF) is stripped,
+  and the rest must have no control characters, no byte order mark or other
+  non-ASCII character, and no surrounding spaces.
 
 Setting both `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` is an error; an empty
 value counts as unset for either. A platform without `O_NOFOLLOW` is refused.

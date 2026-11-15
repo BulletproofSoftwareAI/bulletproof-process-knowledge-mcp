@@ -195,7 +195,7 @@ def read_secret(name: str) -> str | None:
     at most MAX_SECRET_FILE_BYTES, no permission bit for other users and no
     group write; group read is allowed, for a secret shared through a group.
     One trailing newline (LF or CRLF) is stripped, and what remains must be a
-    single line usable as an HTTP header value. Raises ConfigError, which
+    single line of printable ASCII with no surrounding spaces. Raises ConfigError, which
     names the variable; no message contains the value.
     """
     file_var = f"{name}_FILE"
@@ -257,12 +257,16 @@ def read_secret(name: str) -> str | None:
             value = value[:-1]
     if not value:
         raise ConfigError(f"{file_var}: {path} is empty")
-    # requests rejects such a header value with an error that quotes it.
-    if value != value.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+    # Checked here, at start: requests rejects a control character with an
+    # error that quotes the value, and a byte order mark or other non-ASCII
+    # character would fail, or be sent mangled, later inside the HTTP client.
+    if any(not 0x20 <= ord(c) <= 0x7E for c in value):
         raise ConfigError(
-            f"{file_var}: {path} must hold the key alone on one line, with no "
-            "control characters or surrounding whitespace"
+            f"{file_var}: {path} must hold the key alone on one line, as printable "
+            "ASCII (no control characters, byte order mark or other non-ASCII characters)"
         )
+    if value != value.strip(" "):
+        raise ConfigError(f"{file_var}: {path} has spaces around the key")
     return value
 
 

@@ -12,6 +12,7 @@ Transport: stdio (MCP standard).
 Configuration via environment variables:
     QDRANT_URL          (default http://localhost:6333)
     QDRANT_API_KEY      (optional)
+    QDRANT_API_KEY_FILE (optional — read the key from this file instead)
     EMBEDDING_MODEL     (default sentence-transformers/all-MiniLM-L6-v2)
     EMBEDDING_MODEL_DIR (optional — load the model from this absolute path,
                          never download it; see docs/ADMINISTRATOR.md)
@@ -25,6 +26,7 @@ exceptions are converted to typed error responses, never raw stack traces.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -68,29 +70,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 
 # ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-class Config:
-    # Trailing slash stripped, as ingest.py does, so a URL ending in "/" does
-    # not produce "//collections/..." request paths.
-    QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333").rstrip("/")
-    QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY") or None
-    EMBEDDING_MODEL = os.environ.get(
-        "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
-    )
-    # Opt-in: load the model from this directory and never download it.
-    EMBEDDING_MODEL_DIR = os.environ.get("EMBEDDING_MODEL_DIR") or None
-    SCHEMA_PATH = Path(os.environ.get("SCHEMA_PATH", "/knowledge/_schema.yaml"))
-    AUDIT_BUS_URL = os.environ.get("AUDIT_BUS_URL") or None
-    DUPLICATE_THRESHOLD = float(os.environ.get("DUPLICATE_THRESHOLD", "0.85"))
-
-
-# ---------------------------------------------------------------------------
-# Offline embedding model (EMBEDDING_MODEL_DIR)
+# Shared with ingest.py: configuration errors, the offline embedding model
+# (EMBEDDING_MODEL_DIR) and credentials from files (QDRANT_API_KEY_FILE).
 #
 # ingest.py carries an identical copy of everything from here to the end of
-# load_offline_embedder() (the Docker image ships server.py alone); the
-# offline tests assert the two copies have the same source.
+# secret_setting() (the Docker image ships server.py alone); the offline
+# tests assert the two copies have the same source.
 # ---------------------------------------------------------------------------
 class ConfigError(RuntimeError):
     """Configuration that cannot work. The message names the setting at fault
@@ -197,6 +182,120 @@ def load_offline_embedder(model_name: str, model_dir: str):
         ) from exc
 
 
+# Upper bound on a credential file's size; an API key is far smaller.
+MAX_SECRET_FILE_BYTES = 4096
+
+
+def read_secret(name: str) -> str | None:
+    """Credential `name` from the environment, or from the file `name`_FILE names.
+
+    An empty variable counts as unset; setting both is an error. The file is
+    opened once, with O_NOFOLLOW (a symlink is refused) and O_NONBLOCK (a FIFO
+    cannot stall start-up), and checked on that descriptor: a regular file of
+    at most MAX_SECRET_FILE_BYTES, no permission bit for other users and no
+    group write; group read is allowed, for a secret shared through a group.
+    One trailing newline (LF or CRLF) is stripped, and what remains must be a
+    single line usable as an HTTP header value. Raises ConfigError, which
+    names the variable; no message contains the value.
+    """
+    file_var = f"{name}_FILE"
+    direct = os.environ.get(name) or None
+    path = os.environ.get(file_var) or None
+    if path is None:
+        return direct
+    if direct is not None:
+        raise ConfigError(f"{name} and {file_var} are both set; set only one of them")
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nofollow is None or nonblock is None:
+        raise ConfigError(
+            f"{file_var}: this platform lacks O_NOFOLLOW or O_NONBLOCK, so the file "
+            "cannot be opened safely; refusing to read it"
+        )
+    try:
+        fd = os.open(path, os.O_RDONLY | nofollow | nonblock | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):  # EMLINK: O_NOFOLLOW on FreeBSD
+            raise ConfigError(f"{file_var}: {path} is a symbolic link, which is not followed") from None
+        raise ConfigError(f"{file_var}: cannot open {path}: {exc.strerror}") from None
+    try:
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"{file_var}: {path} is not a regular file")
+        if mode & 0o007:
+            raise ConfigError(
+                f"{file_var}: {path} has mode {mode:04o}; other users must have no "
+                "access (e.g. chmod 0400, or 0440 to share it through a group)"
+            )
+        if mode & 0o022:
+            raise ConfigError(f"{file_var}: {path} has mode {mode:04o}; it must not be group-writable")
+        if st.st_size > MAX_SECRET_FILE_BYTES:
+            raise ConfigError(
+                f"{file_var}: {path} is {st.st_size} bytes; the limit is {MAX_SECRET_FILE_BYTES} bytes"
+            )
+        chunks: list[bytes] = []
+        remaining = MAX_SECRET_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) > MAX_SECRET_FILE_BYTES:
+        raise ConfigError(f"{file_var}: {path} grew past the limit of {MAX_SECRET_FILE_BYTES} bytes")
+    try:
+        value = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{file_var}: {path} is not UTF-8 text") from None
+    if value.endswith("\n"):
+        value = value[:-1]
+        if value.endswith("\r"):
+            value = value[:-1]
+    if not value:
+        raise ConfigError(f"{file_var}: {path} is empty")
+    # requests rejects such a header value with an error that quotes it.
+    if value != value.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        raise ConfigError(
+            f"{file_var}: {path} must hold the key alone on one line, with no "
+            "control characters or surrounding whitespace"
+        )
+    return value
+
+
+def secret_setting(name: str) -> tuple[str | None, ConfigError | None]:
+    """read_secret() for a setting read at import: the error is returned, not
+    raised, so a bad file fails the start-up check instead of the import."""
+    try:
+        return read_secret(name), None
+    except ConfigError as exc:
+        return None, exc
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+class Config:
+    # Trailing slash stripped, as ingest.py does, so a URL ending in "/" does
+    # not produce "//collections/..." request paths.
+    QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333").rstrip("/")
+    # From QDRANT_API_KEY, or the file QDRANT_API_KEY_FILE names. A bad file is
+    # held as QDRANT_API_KEY_ERROR: startup_check() exits on it and
+    # _q_headers() refuses to build a request without the key.
+    QDRANT_API_KEY, QDRANT_API_KEY_ERROR = secret_setting("QDRANT_API_KEY")
+    EMBEDDING_MODEL = os.environ.get(
+        "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+    )
+    # Opt-in: load the model from this directory and never download it.
+    EMBEDDING_MODEL_DIR = os.environ.get("EMBEDDING_MODEL_DIR") or None
+    SCHEMA_PATH = Path(os.environ.get("SCHEMA_PATH", "/knowledge/_schema.yaml"))
+    AUDIT_BUS_URL = os.environ.get("AUDIT_BUS_URL") or None
+    DUPLICATE_THRESHOLD = float(os.environ.get("DUPLICATE_THRESHOLD", "0.85"))
+
+
 # ---------------------------------------------------------------------------
 # Embedding model (lazy)
 # ---------------------------------------------------------------------------
@@ -227,6 +326,9 @@ def embed(text: str) -> list[float]:
 # Qdrant helpers
 # ---------------------------------------------------------------------------
 def _q_headers() -> dict:
+    if Config.QDRANT_API_KEY_ERROR is not None:
+        # Never send a Qdrant request without the key the operator configured.
+        raise ConfigError(str(Config.QDRANT_API_KEY_ERROR))
     h = {"Content-Type": "application/json"}
     if Config.QDRANT_API_KEY:
         h["api-key"] = Config.QDRANT_API_KEY
@@ -626,6 +728,8 @@ def startup_check() -> None:
     With EMBEDDING_MODEL_DIR set the model is loaded here, so a missing,
     incomplete or unloadable directory stops the process before it serves.
     """
+    if Config.QDRANT_API_KEY_ERROR is not None:
+        raise ConfigError(str(Config.QDRANT_API_KEY_ERROR))
     if Config.EMBEDDING_MODEL_DIR:
         get_embedder()
 

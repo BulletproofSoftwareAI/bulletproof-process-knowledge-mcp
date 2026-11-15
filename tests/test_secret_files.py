@@ -200,6 +200,25 @@ class TestReadSecret:
         monkeypatch.setenv("QDRANT_API_KEY_FILE", str(_secret_file(tmp_path / "k", content)))
         self._error(filename, secret)
 
+    @pytest.mark.parametrize(
+        "template",
+        ["﻿{s}", "{s}é", "{s} x", "{s} x", "{s}​"],
+        ids=["utf8-bom", "e-acute", "nbsp", "line-separator", "zero-width-space"],
+    )
+    def test_a_value_that_is_not_printable_ascii_is_refused(
+        self, filename, tmp_path, monkeypatch, secret, template
+    ):
+        # A BOM or other non-ASCII character used to pass the checks and then
+        # fail, or be sent mangled, inside the HTTP client.
+        content = template.format(s=secret)
+        monkeypatch.setenv("QDRANT_API_KEY_FILE", str(_secret_file(tmp_path / "k", content)))
+        assert "printable ASCII" in self._error(filename, secret)
+
+    def test_printable_ascii_punctuation_is_accepted(self, filename, tmp_path, monkeypatch, secret):
+        value = secret + "-_.~+/=!#$%&*^|:;,?@[]{}()<>'\"`\\"
+        monkeypatch.setenv("QDRANT_API_KEY_FILE", str(_secret_file(tmp_path / "k", value + "\n")))
+        assert self._read(filename) == value
+
     def test_non_utf8_is_refused(self, filename, tmp_path, monkeypatch, secret):
         monkeypatch.setenv(
             "QDRANT_API_KEY_FILE", str(_secret_file(tmp_path / "k", secret.encode() + b"\xff"))

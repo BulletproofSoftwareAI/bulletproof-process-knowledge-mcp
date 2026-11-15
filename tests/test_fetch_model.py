@@ -110,10 +110,12 @@ def model_dir(tmp_path) -> Path:
 
 
 class FakeResponse:
-    def __init__(self, url: str, body: bytes, status: int = 200, final_url: str | None = None):
+    def __init__(self, url: str, body: bytes, status: int = 200, final_url: str | None = None,
+                 headers: dict | None = None):
         self.url = final_url or url
         self.status_code = status
         self._body = body
+        self.headers = headers or {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -311,6 +313,29 @@ class TestVerify:
     def test_an_absent_directory_fails(self, fm, manifest_path, tmp_path):
         assert self._verify(fm, manifest_path, tmp_path / "absent") == 1
 
+    @pytest.mark.parametrize("mode", [0o664, 0o646, 0o666])
+    def test_a_group_or_other_writable_file_fails(self, fm, manifest_path, model_dir, capsys, mode):
+        os.chmod(model_dir / "model.onnx", mode)
+        assert self._verify(fm, manifest_path, model_dir) == 1
+        assert "model.onnx" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("mode", [0o775, 0o757, 0o1777])
+    def test_a_group_or_other_writable_directory_fails(self, fm, manifest_path, model_dir, mode):
+        os.chmod(model_dir, mode)
+        try:
+            assert self._verify(fm, manifest_path, model_dir) == 1
+        finally:
+            os.chmod(model_dir, 0o755)
+
+    def test_read_only_modes_pass(self, fm, manifest_path, model_dir):
+        for p in model_dir.iterdir():
+            os.chmod(p, 0o444)
+        os.chmod(model_dir, 0o555)
+        try:
+            assert self._verify(fm, manifest_path, model_dir) == 0
+        finally:
+            os.chmod(model_dir, 0o755)
+
     def test_the_command_line_exit_status(self, manifest_path, model_dir):
         # The stack runs this at start; check the real process exit status.
         def run(d):
@@ -351,6 +376,8 @@ class TestFetch:
         for _, kwargs in session.requests:
             assert kwargs.get("timeout")
             assert "auth" not in kwargs and "Authorization" not in (kwargs.get("headers") or {})
+            # Redirects are followed by fetch_model.py itself, one checked hop at a time.
+            assert kwargs.get("allow_redirects") is False
 
     def test_fetched_files_are_read_only(self, fm, manifest_path, tmp_path):
         dest = tmp_path / "out"
@@ -389,6 +416,71 @@ class TestFetch:
         routes[url] = FakeResponse(url, FILES["config.json"], final_url="http://cdn.example/config.json")
         with pytest.raises(fm.FetchError, match="https"):
             fm.fetch(fm.load_manifest(manifest_path), tmp_path / "out", session=FakeSession(routes))
+
+    @staticmethod
+    def _redirect(url: str, location: str, status: int = 302) -> FakeResponse:
+        return FakeResponse(url, b"", status=status, headers={"Location": location})
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    def test_https_redirects_are_followed(self, fm, manifest_path, tmp_path, status):
+        routes = _file_routes()
+        url = _resolve_url("model.onnx")
+        cdn = "https://cdn-lfs.example/blobs/abc"
+        routes[url] = self._redirect(url, cdn, status)
+        routes[cdn] = FILES["model.onnx"]
+        session = FakeSession(routes)
+        fm.fetch(fm.load_manifest(manifest_path), tmp_path / "out", session=session)
+        assert (tmp_path / "out" / "model.onnx").read_bytes() == FILES["model.onnx"]
+        assert cdn in [u for u, _ in session.requests]
+
+    def test_a_relative_location_is_resolved_against_the_hop(self, fm, manifest_path, tmp_path):
+        routes = _file_routes()
+        url = _resolve_url("config.json")
+        routes[url] = self._redirect(url, "/blobs/config")
+        routes["https://huggingface.co/blobs/config"] = FILES["config.json"]
+        fm.fetch(fm.load_manifest(manifest_path), tmp_path / "out", session=FakeSession(routes))
+        assert (tmp_path / "out" / "config.json").read_bytes() == FILES["config.json"]
+
+    def test_a_plain_http_hop_is_refused_even_if_it_ends_on_https(
+        self, fm, manifest_path, tmp_path
+    ):
+        routes = _file_routes()
+        url = _resolve_url("config.json")
+        hop = "http://cdn.example/config.json"
+        routes[url] = self._redirect(url, hop)
+        routes[hop] = self._redirect(hop, "https://cdn.example/config.json")
+        routes["https://cdn.example/config.json"] = FILES["config.json"]
+        session = FakeSession(routes)
+        with pytest.raises(fm.FetchError, match="https"):
+            fm.fetch(fm.load_manifest(manifest_path), tmp_path / "out", session=session)
+        assert hop not in [u for u, _ in session.requests]  # never requested
+        assert not (tmp_path / "out").exists()
+
+    def test_a_redirect_loop_hits_the_hop_limit(self, fm, manifest_path, tmp_path):
+        routes = _file_routes()
+        a, b = "https://cdn.example/a", "https://cdn.example/b"
+        url = _resolve_url("config.json")
+        routes[url] = self._redirect(url, a)
+        routes[a] = self._redirect(a, b)
+        routes[b] = self._redirect(b, a)
+        session = FakeSession(routes)
+        with pytest.raises(fm.FetchError, match="redirect"):
+            fm.fetch(fm.load_manifest(manifest_path), tmp_path / "out", session=session)
+        assert len(session.requests) == fm.MAX_REDIRECTS + 1
+
+    def test_a_redirect_without_location_is_refused(self, fm, manifest_path, tmp_path):
+        routes = _file_routes()
+        url = _resolve_url("config.json")
+        routes[url] = FakeResponse(url, b"", status=302)
+        with pytest.raises(fm.FetchError, match="Location"):
+            fm.fetch(fm.load_manifest(manifest_path), tmp_path / "out", session=FakeSession(routes))
+
+    def test_generate_refuses_an_http_hop_for_the_listing(self, fm, tmp_path):
+        hop = "http://huggingface.co/api/listing"
+        routes = {TREE_URL: self._redirect(TREE_URL, hop), hop: _tree(FILES)}
+        with pytest.raises(fm.FetchError, match="https"):
+            fm.generate_manifest("sentence-transformers/all-MiniLM-L6-v2", REVISION,
+                                 tmp_path / "m.json", session=FakeSession(routes))
 
     def test_an_existing_destination_is_not_touched(self, fm, manifest_path, tmp_path):
         dest = tmp_path / "out"
@@ -483,6 +575,28 @@ class TestGenerateManifest:
         with pytest.raises(fm.ManifestError, match="40"):
             fm.generate_manifest("sentence-transformers/all-MiniLM-L6-v2", "main",
                                  tmp_path / "m.json", session=FakeSession({}))
+
+
+# ---------------------------------------------------------------------------
+# The repo's image carries the verify command; the docs require running it
+# ---------------------------------------------------------------------------
+
+
+class TestImageAndDocs:
+    def test_dockerfile_copies_the_tool_and_manifest_root_owned(self):
+        lines = [line.split() for line in (REPO_ROOT / "Dockerfile").read_text().splitlines()]
+        copies = [words for words in lines if words and words[0].upper() == "COPY"]
+        carrying = [w for w in copies if "fetch_model.py" in w and "model-manifest.json" in w]
+        assert carrying, "Dockerfile does not COPY fetch_model.py and model-manifest.json"
+        words = carrying[0]
+        assert words[-1] in ("/app/", "/app")
+        # Root-owned, so the service user cannot rewrite the manifest it checks against.
+        assert not any(w.startswith("--chown") for w in words)
+
+    def test_administrator_guide_requires_verify_and_a_read_only_directory(self):
+        guide = (REPO_ROOT / "docs" / "ADMINISTRATOR.md").read_text()
+        assert 'fetch_model.py --verify "$EMBEDDING_MODEL_DIR"' in guide
+        assert "must not be writable by the service user" in guide
 
 
 # ---------------------------------------------------------------------------

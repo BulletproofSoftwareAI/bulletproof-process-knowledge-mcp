@@ -13,6 +13,8 @@ Configuration via environment variables:
     QDRANT_URL          (default http://localhost:6333)
     QDRANT_API_KEY      (optional)
     EMBEDDING_MODEL     (default sentence-transformers/all-MiniLM-L6-v2)
+    EMBEDDING_MODEL_DIR (optional — load the model from this absolute path,
+                         never download it; see docs/ADMINISTRATOR.md)
     SCHEMA_PATH         (default /knowledge/_schema.yaml)
     AUDIT_BUS_URL       (optional — POST tool invocations as audit events)
     DUPLICATE_THRESHOLD (default 0.85)
@@ -26,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -75,9 +78,123 @@ class Config:
     EMBEDDING_MODEL = os.environ.get(
         "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
     )
+    # Opt-in: load the model from this directory and never download it.
+    EMBEDDING_MODEL_DIR = os.environ.get("EMBEDDING_MODEL_DIR") or None
     SCHEMA_PATH = Path(os.environ.get("SCHEMA_PATH", "/knowledge/_schema.yaml"))
     AUDIT_BUS_URL = os.environ.get("AUDIT_BUS_URL") or None
     DUPLICATE_THRESHOLD = float(os.environ.get("DUPLICATE_THRESHOLD", "0.85"))
+
+
+# ---------------------------------------------------------------------------
+# Offline embedding model (EMBEDDING_MODEL_DIR)
+#
+# ingest.py carries an identical copy of everything from here to the end of
+# load_offline_embedder() (the Docker image ships server.py alone); the
+# offline tests assert the two copies have the same source.
+# ---------------------------------------------------------------------------
+class ConfigError(RuntimeError):
+    """Configuration that cannot work. The message names the setting at fault
+    and never contains a secret value."""
+
+
+# Files fastembed reads besides the model's own (model_file, additional_files).
+# It treats config.json (pad token id) and special_tokens_map.json (special
+# tokens) as optional, but a missing one can silently change how text is
+# tokenized and padded, so offline loading requires both.
+OFFLINE_MODEL_FILES = (
+    "config.json",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+# huggingface_hub switches set when EMBEDDING_MODEL_DIR is in use, as defence
+# in depth: fastembed is never asked to download, and these make the hub
+# library refuse to even if something asked it to.
+HF_OFFLINE_SWITCHES = {"HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
+
+
+def check_model_dir(model_dir: str) -> Path:
+    """The directory EMBEDDING_MODEL_DIR names, checked before fastembed loads."""
+    path = Path(model_dir)
+    if not path.is_absolute():
+        raise ConfigError(f"EMBEDDING_MODEL_DIR must be an absolute path, got {model_dir!r}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise ConfigError(f"EMBEDDING_MODEL_DIR: {model_dir} does not exist") from None
+    except OSError as exc:
+        raise ConfigError(f"EMBEDDING_MODEL_DIR: cannot read {model_dir}: {exc.strerror}") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise ConfigError(f"EMBEDDING_MODEL_DIR: {model_dir} is a symbolic link; name the directory itself")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ConfigError(f"EMBEDDING_MODEL_DIR: {model_dir} is not a directory")
+    return path
+
+
+def force_hf_offline() -> None:
+    """Switch huggingface_hub to offline mode, whether or not it is imported yet."""
+    os.environ.update(HF_OFFLINE_SWITCHES)
+    # huggingface_hub reads these once, when it is first imported.
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is not None:
+        constants.HF_HUB_OFFLINE = True
+        constants.HF_HUB_DISABLE_TELEMETRY = True
+
+
+def load_offline_embedder(model_name: str, model_dir: str):
+    """A fastembed TextEmbedding loaded from model_dir; it never downloads.
+
+    Raises ConfigError, before any network library is asked for anything, if
+    the directory is missing or lacks a file the model needs, and if fastembed
+    cannot load what is there.
+    """
+    path = check_model_dir(model_dir)
+    force_hf_offline()
+    from fastembed import TextEmbedding
+
+    description = next(
+        (
+            m
+            for m in TextEmbedding.list_supported_models()
+            if m["model"].lower() == model_name.lower()
+        ),
+        None,
+    )
+    if description is None:
+        raise ConfigError(f"EMBEDDING_MODEL: {model_name!r} is not a model fastembed supports")
+    needed = [description["model_file"], *description.get("additional_files", []), *OFFLINE_MODEL_FILES]
+    unusable = []
+    for name in needed:
+        try:
+            st = os.lstat(path / name)
+        except OSError:
+            unusable.append(f"{name} (missing)")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            unusable.append(f"{name} (not a regular file)")
+        elif st.st_size == 0:
+            unusable.append(f"{name} (empty)")
+    if unusable:
+        raise ConfigError(
+            f"EMBEDDING_MODEL_DIR: {model_dir} is incomplete for {model_name}: "
+            + ", ".join(unusable)
+        )
+    try:
+        # specific_model_path makes fastembed load from the directory without
+        # consulting the hub; cache_dir is the same directory so fastembed
+        # creates no cache of its own (it mkdirs cache_dir, a no-op when it
+        # exists); local_files_only is fastembed's own no-download switch.
+        return TextEmbedding(
+            model_name=model_name,
+            specific_model_path=str(path),
+            cache_dir=str(path),
+            local_files_only=True,
+        )
+    except Exception as exc:
+        raise ConfigError(
+            f"EMBEDDING_MODEL_DIR: loading {model_name} from {model_dir} failed: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -89,9 +206,13 @@ _embedder = None
 def get_embedder():
     global _embedder
     if _embedder is None:
-        from fastembed import TextEmbedding
-        _embedder = TextEmbedding(model_name=Config.EMBEDDING_MODEL)
-        logger.info("Loaded embedder: %s", Config.EMBEDDING_MODEL)
+        if Config.EMBEDDING_MODEL_DIR:
+            _embedder = load_offline_embedder(Config.EMBEDDING_MODEL, Config.EMBEDDING_MODEL_DIR)
+            logger.info("Loaded embedder: %s from %s", Config.EMBEDDING_MODEL, Config.EMBEDDING_MODEL_DIR)
+        else:
+            from fastembed import TextEmbedding
+            _embedder = TextEmbedding(model_name=Config.EMBEDDING_MODEL)
+            logger.info("Loaded embedder: %s", Config.EMBEDDING_MODEL)
     return _embedder
 
 
@@ -499,8 +620,25 @@ async def run_stdio() -> None:
         )
 
 
+def startup_check() -> None:
+    """Fail at start on configuration that cannot work. Raises ConfigError.
+
+    With EMBEDDING_MODEL_DIR set the model is loaded here, so a missing,
+    incomplete or unloadable directory stops the process before it serves.
+    """
+    if Config.EMBEDDING_MODEL_DIR:
+        get_embedder()
+
+
 def main() -> None:
     """Entry point. Runs MCP stdio loop or one-shot CLI."""
+    try:
+        startup_check()
+    except ConfigError as exc:
+        # The log goes to stderr; stdout is the MCP channel.
+        logger.error("configuration error: %s", exc)
+        sys.exit(2)
+
     if len(sys.argv) > 1 and sys.argv[1] in ("query", "lookup", "validate"):
         # CLI mode for testing
         cmd = sys.argv[1]

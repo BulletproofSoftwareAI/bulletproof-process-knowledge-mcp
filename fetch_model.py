@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Fetch the embedding model for an offline image, and verify it.
+
+The server and ingest.py can load the embedding model from a directory
+(EMBEDDING_MODEL_DIR) instead of downloading it at run time. This tool fills
+that directory at image build time and checks it at start, against
+model-manifest.json, which is committed next to it: the model, the pinned
+Hugging Face commit it comes from, and the name, size and SHA-256 digest of
+every file.
+
+Usage:
+    python fetch_model.py --dest DIR      download into DIR (must not exist)
+    python fetch_model.py --verify DIR    exit 0 only if DIR matches the manifest
+    python fetch_model.py --generate-manifest FILE --revision COMMIT
+                                          maintainer step: write a new manifest
+
+Options:
+    --manifest FILE   manifest to use (default: model-manifest.json beside this file)
+    --model NAME      model for --generate-manifest
+                      (default sentence-transformers/all-MiniLM-L6-v2)
+
+Exit status: 0 success, 1 a download failed or the directory does not match,
+2 the manifest or the command line is invalid.
+
+--dest downloads exactly the manifest's files into a staging directory beside
+DIR, checks each one's size and digest while it streams (a file larger than the
+manifest says is cut off), checks the whole directory again, makes it
+read-only, and only then renames it to DIR. On any failure nothing is left
+behind. It sends no credentials (no Hugging Face token, no ~/.netrc entry).
+--verify needs only the standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+DEFAULT_MANIFEST = Path(__file__).resolve().with_name("model-manifest.json")
+DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_ENDPOINT = "https://huggingface.co"
+
+# The files fastembed itself downloads for a model, besides its model_file and
+# additional_files (allow_patterns in fastembed/common/model_management.py,
+# fastembed 0.9.1). A repo need not have all of them.
+FASTEMBED_BASE_FILES = (
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "preprocessor_config.json",
+)
+# The files server.py requires in EMBEDDING_MODEL_DIR besides the model's own
+# (OFFLINE_MODEL_FILES there); a repo lacking one cannot serve offline.
+REQUIRED_FILES = (
+    "config.json",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+
+MAX_MANIFEST_BYTES = 1 << 20
+_CHUNK = 1 << 20
+# (connect, read) seconds for each request.
+_TIMEOUT = (10, 60)
+
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+_REVISION = re.compile(r"[0-9a-f]{40}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_ENDPOINT = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?")
+
+
+class ManifestError(ValueError):
+    """The manifest (or a request to write one) is malformed."""
+
+
+class FetchError(RuntimeError):
+    """A download failed or did not match the manifest."""
+
+
+# ---------------------------------------------------------------------------
+# Manifest
+# ---------------------------------------------------------------------------
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _exact_keys(obj: Any, keys: set[str], where: str) -> None:
+    if not isinstance(obj, dict):
+        raise ManifestError(f"{where} must be an object")
+    if set(obj) != keys:
+        raise ManifestError(f"{where} must have exactly the keys {sorted(keys)}, has {sorted(obj)}")
+
+
+def validate_manifest(manifest: Any) -> dict:
+    """Check every field; raise ManifestError on the first problem."""
+    _exact_keys(manifest, {"manifest_version", "model", "source", "total_size", "files"}, "manifest")
+    if manifest["manifest_version"] != 1 or not _is_int(manifest["manifest_version"]):
+        raise ManifestError("manifest_version must be 1")
+    if not isinstance(manifest["model"], str) or not manifest["model"]:
+        raise ManifestError("model must be a non-empty string")
+
+    source = manifest["source"]
+    _exact_keys(source, {"endpoint", "repo", "revision"}, "source")
+    if not isinstance(source["endpoint"], str) or not _ENDPOINT.fullmatch(source["endpoint"]):
+        raise ManifestError("source.endpoint must be an https:// origin with no path")
+    if not isinstance(source["repo"], str) or not _REPO.fullmatch(source["repo"]):
+        raise ManifestError("source.repo must look like owner/name")
+    if not isinstance(source["revision"], str) or not _REVISION.fullmatch(source["revision"]):
+        raise ManifestError("source.revision must be a 40-character commit id, not a branch or tag")
+
+    files = manifest["files"]
+    if not isinstance(files, list) or not files:
+        raise ManifestError("files must be a non-empty list")
+    seen: set[str] = set()
+    for i, entry in enumerate(files):
+        _exact_keys(entry, {"name", "size", "sha256"}, f"files[{i}]")
+        name = entry["name"]
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
+            raise ManifestError(
+                f"files[{i}].name {name!r} must be a plain file name (no directory, not hidden)"
+            )
+        if name in seen:
+            raise ManifestError(f"files[{i}].name {name!r} is listed twice")
+        seen.add(name)
+        if not _is_int(entry["size"]) or entry["size"] < 0:
+            raise ManifestError(f"files[{i}].size must be a non-negative integer")
+        if not isinstance(entry["sha256"], str) or not _SHA256.fullmatch(entry["sha256"]):
+            raise ManifestError(f"files[{i}].sha256 must be 64 lowercase hex digits")
+
+    total = sum(entry["size"] for entry in files)
+    if not _is_int(manifest["total_size"]) or manifest["total_size"] != total:
+        raise ManifestError(f"total_size must equal the sum of the file sizes ({total})")
+    return manifest
+
+
+def load_manifest(path: Path | str) -> dict:
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+    except OSError as exc:
+        raise ManifestError(f"cannot read manifest {path}: {exc.strerror}") from None
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ManifestError(f"manifest {path} is larger than {MAX_MANIFEST_BYTES} bytes")
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ManifestError(f"manifest {path} is not valid JSON: {exc}") from None
+    return validate_manifest(manifest)
+
+
+# ---------------------------------------------------------------------------
+# Verify
+# ---------------------------------------------------------------------------
+
+
+def _open_nofollow(path: Path) -> int:
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise FetchError("this platform lacks O_NOFOLLOW; refusing to read model files")
+    return os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+
+
+def _check_file(path: Path, entry: dict) -> list[str]:
+    name = entry["name"]
+    try:
+        fd = _open_nofollow(path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            return [f"{name}: is a symbolic link"]
+        return [f"{name}: cannot open: {exc.strerror}"]
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return [f"{name}: not a regular file"]
+        if st.st_size != entry["size"]:
+            return [f"{name}: size {st.st_size} bytes, the manifest says {entry['size']}"]
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, _CHUNK):
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    if digest.hexdigest() != entry["sha256"]:
+        return [f"{name}: sha256 {digest.hexdigest()} does not match the manifest's {entry['sha256']}"]
+    return []
+
+
+def verify_dir(directory: Path | str, manifest: dict) -> list[str]:
+    """Every way `directory` differs from the manifest; empty when it matches."""
+    directory = Path(directory)
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError:
+        return [f"{directory} does not exist"]
+    except OSError as exc:
+        return [f"cannot read {directory}: {exc.strerror}"]
+    if stat.S_ISLNK(st.st_mode):
+        return [f"{directory} is a symbolic link; name the directory itself"]
+    if not stat.S_ISDIR(st.st_mode):
+        return [f"{directory} is not a directory"]
+
+    expected = {entry["name"]: entry for entry in manifest["files"]}
+    present = set(os.listdir(directory))
+    problems = [f"{name}: not in the manifest" for name in sorted(present - set(expected))]
+    for name, entry in sorted(expected.items()):
+        if name not in present:
+            problems.append(f"{name}: missing")
+        else:
+            problems.extend(_check_file(directory / name, entry))
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Download
+# ---------------------------------------------------------------------------
+
+
+def _no_credentials(request):
+    """Session auth that adds nothing; it also stops requests reading ~/.netrc."""
+    return request
+
+
+def _new_session():
+    import requests
+
+    session = requests.Session()
+    # trust_env would let requests add ~/.netrc credentials, on redirects too;
+    # keep only the two environment settings a build may need.
+    session.trust_env = False
+    session.auth = _no_credentials
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if proxy:
+        session.proxies = {"https": proxy}
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if ca_bundle:
+        session.verify = ca_bundle
+    session.headers["User-Agent"] = "bulletproof-process-knowledge-mcp-fetch-model"
+    return session
+
+
+def _file_url(source: dict, name: str) -> str:
+    return f"{source['endpoint']}/{source['repo']}/resolve/{source['revision']}/{name}"
+
+
+def _stream(session, url: str, path: Path, name: str, max_size: int) -> tuple[int, str]:
+    """Download url into the new file path; return (size, sha256). At most max_size bytes."""
+    try:
+        response = session.get(url, stream=True, timeout=_TIMEOUT)
+    except Exception as exc:
+        raise FetchError(f"{name}: download failed: {type(exc).__name__}: {exc}") from None
+    with response:
+        if not str(response.url).startswith("https://"):
+            raise FetchError(f"{name}: redirected to {response.url}, which is not https")
+        try:
+            response.raise_for_status()
+        except Exception as exc:
+            raise FetchError(f"{name}: download failed: {exc}") from None
+        digest = hashlib.sha256()
+        size = 0
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as out:
+            try:
+                for chunk in response.iter_content(chunk_size=_CHUNK):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > max_size:
+                        raise FetchError(f"{name}: the server sent more than {max_size} bytes")
+                    digest.update(chunk)
+                    out.write(chunk)
+            except FetchError:
+                raise
+            except Exception as exc:
+                raise FetchError(f"{name}: download failed: {type(exc).__name__}: {exc}") from None
+    return size, digest.hexdigest()
+
+
+def _remove_tree(path: Path) -> None:
+    if not path.exists():
+        return
+    os.chmod(path, 0o700)  # a finished staging dir is read-only
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def fetch(manifest: dict, dest: Path | str, session=None) -> None:
+    """Download the manifest's files into the new directory dest, verified."""
+    dest = Path(dest)
+    if os.path.lexists(dest):
+        raise FetchError(f"{dest} exists; fetch into a directory that does not exist yet")
+    if not dest.parent.is_dir():
+        raise FetchError(f"{dest.parent} is not a directory")
+    own_session = session is None
+    if own_session:
+        session = _new_session()
+    staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.partial-", dir=dest.parent))
+    try:
+        for entry in manifest["files"]:
+            name = entry["name"]
+            size, sha = _stream(session, _file_url(manifest["source"], name), staging / name,
+                                name, entry["size"])
+            if size != entry["size"]:
+                raise FetchError(f"{name}: got {size} bytes, the manifest says {entry['size']}")
+            if sha != entry["sha256"]:
+                raise FetchError(f"{name}: sha256 {sha} does not match the manifest's {entry['sha256']}")
+        problems = verify_dir(staging, manifest)
+        if problems:
+            raise FetchError("; ".join(problems))
+        for entry in manifest["files"]:
+            os.chmod(staging / entry["name"], 0o444)
+        os.chmod(staging, 0o555)
+        if os.path.lexists(dest):
+            raise FetchError(f"{dest} appeared while fetching; not replacing it")
+        os.rename(staging, dest)
+    except BaseException:
+        _remove_tree(staging)
+        raise
+    finally:
+        if own_session:
+            session.close()
+
+
+# ---------------------------------------------------------------------------
+# Generate (maintainer step)
+# ---------------------------------------------------------------------------
+
+
+def _model_description(model: str) -> dict:
+    try:
+        from fastembed import TextEmbedding
+    except ImportError:
+        raise ManifestError("--generate-manifest needs fastembed installed") from None
+    for description in TextEmbedding.list_supported_models():
+        if description["model"].lower() == model.lower():
+            return description
+    raise ManifestError(f"{model!r} is not a model fastembed supports")
+
+
+def generate_manifest(model: str, revision: str, out: Path | str, session=None,
+                      endpoint: str = DEFAULT_ENDPOINT) -> dict:
+    """Download the model's files at `revision`, hash them, write the manifest to `out`."""
+    if not _REVISION.fullmatch(revision or ""):
+        raise ManifestError("--revision must be a 40-character commit id, not a branch or tag")
+    description = _model_description(model)
+    repo = description["sources"].get("hf")
+    if not repo:
+        raise ManifestError(f"{model} has no Hugging Face source in fastembed")
+    own_files = [description["model_file"], *description.get("additional_files", [])]
+    wanted = set(FASTEMBED_BASE_FILES) | set(own_files)
+    required = set(REQUIRED_FILES) | set(own_files)
+    nested = sorted(name for name in wanted if not _NAME.fullmatch(name))
+    if nested:
+        raise ManifestError(f"{model} needs files in subdirectories ({nested}); not supported")
+
+    own_session = session is None
+    if own_session:
+        session = _new_session()
+    try:
+        tree_url = f"{endpoint}/api/models/{repo}/tree/{revision}?recursive=true"
+        try:
+            response = session.get(tree_url, timeout=_TIMEOUT)
+            response.raise_for_status()
+            tree = response.json()
+        except Exception as exc:
+            raise FetchError(f"listing {repo} at {revision} failed: {exc}") from None
+        listed = {
+            item["path"]: item
+            for item in tree
+            if isinstance(item, dict) and item.get("type") == "file" and item.get("path") in wanted
+        }
+        missing = sorted(required - set(listed))
+        if missing:
+            raise FetchError(f"{repo} at {revision} lacks files offline loading needs: {missing}")
+
+        source = {"endpoint": endpoint, "repo": repo, "revision": revision}
+        entries = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in sorted(listed):
+                item = listed[name]
+                size, sha = _stream(session, _file_url(source, name), Path(tmp) / name, name,
+                                    int(item["size"]))
+                if size != item["size"]:
+                    raise FetchError(f"{name}: got {size} bytes, the repo lists {item['size']}")
+                lfs_oid = (item.get("lfs") or {}).get("oid")
+                if lfs_oid is not None and lfs_oid != sha:
+                    raise FetchError(f"{name}: sha256 {sha} differs from the repo's LFS oid {lfs_oid}")
+                entries.append({"name": name, "size": size, "sha256": sha})
+    finally:
+        if own_session:
+            session.close()
+
+    manifest = validate_manifest({
+        "manifest_version": 1,
+        "model": description["model"],
+        "source": source,
+        "total_size": sum(e["size"] for e in entries),
+        "files": entries,
+    })
+    out = Path(out)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2) + "\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, out)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+
+def _summary(manifest: dict) -> str:
+    total = manifest["total_size"]
+    return f"{len(manifest['files'])} files, {total} bytes ({total / (1 << 20):.1f} MiB)"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fetch the embedding model for an offline image, or verify a directory "
+        "against model-manifest.json."
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dest", metavar="DIR", help="download into DIR, which must not exist")
+    mode.add_argument("--verify", metavar="DIR", help="exit 0 only if DIR matches the manifest")
+    mode.add_argument("--generate-manifest", metavar="FILE",
+                      help="maintainer step: write a manifest for --model at --revision")
+    parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST),
+                        help="manifest file (default: model-manifest.json beside this script)")
+    parser.add_argument("--revision", help="commit id for --generate-manifest")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="model for --generate-manifest")
+    args = parser.parse_args(argv)
+
+    if args.generate_manifest:
+        try:
+            manifest = generate_manifest(args.model, args.revision, args.generate_manifest)
+        except ManifestError as exc:
+            print(f"fetch_model: {exc}", file=sys.stderr)
+            return 2
+        except FetchError as exc:
+            print(f"fetch_model: {exc}", file=sys.stderr)
+            return 1
+        print(f"wrote {args.generate_manifest}: {manifest['model']} at "
+              f"{manifest['source']['revision']}, {_summary(manifest)}")
+        return 0
+
+    try:
+        manifest = load_manifest(args.manifest)
+    except ManifestError as exc:
+        print(f"fetch_model: {exc}", file=sys.stderr)
+        return 2
+
+    if args.verify:
+        try:
+            problems = verify_dir(args.verify, manifest)
+        except FetchError as exc:
+            problems = [str(exc)]
+        if problems:
+            for problem in problems:
+                print(f"fetch_model: {args.verify}: {problem}", file=sys.stderr)
+            return 1
+        print(f"OK: {args.verify} matches {args.manifest} ({_summary(manifest)})")
+        return 0
+
+    try:
+        fetch(manifest, args.dest)
+    except FetchError as exc:
+        print(f"fetch_model: {exc}", file=sys.stderr)
+        return 1
+    print(f"fetched {manifest['model']} into {args.dest} ({_summary(manifest)})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

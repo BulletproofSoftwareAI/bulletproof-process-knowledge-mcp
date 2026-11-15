@@ -44,6 +44,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 DEFAULT_MANIFEST = Path(__file__).resolve().with_name("model-manifest.json")
 DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
@@ -72,6 +73,9 @@ MAX_MANIFEST_BYTES = 1 << 20
 _CHUNK = 1 << 20
 # (connect, read) seconds for each request.
 _TIMEOUT = (10, 60)
+# Redirect hops followed per file (Hugging Face uses one, to its CDN).
+MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -185,6 +189,8 @@ def _check_file(path: Path, entry: dict) -> list[str]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return [f"{name}: not a regular file"]
+        if st.st_mode & 0o022:
+            return [f"{name}: mode {stat.S_IMODE(st.st_mode):04o} is group- or other-writable"]
         if st.st_size != entry["size"]:
             return [f"{name}: size {st.st_size} bytes, the manifest says {entry['size']}"]
         digest = hashlib.sha256()
@@ -211,9 +217,12 @@ def verify_dir(directory: Path | str, manifest: dict) -> list[str]:
     if not stat.S_ISDIR(st.st_mode):
         return [f"{directory} is not a directory"]
 
+    problems = []
+    if st.st_mode & 0o022:
+        problems.append(f"{directory}: mode {stat.S_IMODE(st.st_mode):04o} is group- or other-writable")
     expected = {entry["name"]: entry for entry in manifest["files"]}
     present = set(os.listdir(directory))
-    problems = [f"{name}: not in the manifest" for name in sorted(present - set(expected))]
+    problems += [f"{name}: not in the manifest" for name in sorted(present - set(expected))]
     for name, entry in sorted(expected.items()):
         if name not in present:
             problems.append(f"{name}: missing")
@@ -254,12 +263,33 @@ def _file_url(source: dict, name: str) -> str:
     return f"{source['endpoint']}/{source['repo']}/resolve/{source['revision']}/{name}"
 
 
+def _get(session, url: str, name: str, stream: bool):
+    """GET url, following redirects one hop at a time; every hop must be https.
+
+    requests' own redirect handling only lets the final URL be checked, so a
+    hop through plain http would go unnoticed; it is turned off and each
+    Location is checked before it is requested, up to MAX_REDIRECTS hops.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        if not url.startswith("https://"):
+            raise FetchError(f"{name}: refusing {url}: every request and redirect must be https")
+        try:
+            response = session.get(url, stream=stream, timeout=_TIMEOUT, allow_redirects=False)
+        except Exception as exc:
+            raise FetchError(f"{name}: download failed: {type(exc).__name__}: {exc}") from None
+        if response.status_code not in _REDIRECT_STATUSES:
+            return response
+        location = response.headers.get("Location")
+        response.close()
+        if not location:
+            raise FetchError(f"{name}: HTTP {response.status_code} redirect from {url} has no Location")
+        url = urljoin(url, location)
+    raise FetchError(f"{name}: more than {MAX_REDIRECTS} redirects")
+
+
 def _stream(session, url: str, path: Path, name: str, max_size: int) -> tuple[int, str]:
     """Download url into the new file path; return (size, sha256). At most max_size bytes."""
-    try:
-        response = session.get(url, stream=True, timeout=_TIMEOUT)
-    except Exception as exc:
-        raise FetchError(f"{name}: download failed: {type(exc).__name__}: {exc}") from None
+    response = _get(session, url, name, stream=True)
     with response:
         if not str(response.url).startswith("https://"):
             raise FetchError(f"{name}: redirected to {response.url}, which is not https")
@@ -368,8 +398,8 @@ def generate_manifest(model: str, revision: str, out: Path | str, session=None,
         session = _new_session()
     try:
         tree_url = f"{endpoint}/api/models/{repo}/tree/{revision}?recursive=true"
+        response = _get(session, tree_url, "repository listing", stream=False)
         try:
-            response = session.get(tree_url, timeout=_TIMEOUT)
             response.raise_for_status()
             tree = response.json()
         except Exception as exc:

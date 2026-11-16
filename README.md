@@ -60,6 +60,7 @@ so edit it to match your own conventions.
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant HTTP REST endpoint |
 | `QDRANT_API_KEY` | _(none)_ | Optional; sent as the `api-key` header |
 | `QDRANT_API_KEY_FILE` | _(none)_ | Optional; read the key from this file instead (owner/group-only permissions, not a symlink). Setting both is an error |
+| `QDRANT_API_KEY_ALLOWED_HOSTS` | _(none)_ | Optional; the only hosts the key is sent to (comma- or space-separated). Unset: a key from `QDRANT_API_KEY_FILE` goes only to `localhost`, `127.0.0.1`, `::1` and `qdrant`; a key from `QDRANT_API_KEY` is not host-checked, as before. A request carrying the key never follows a redirect. See [Where the key may be sent](docs/ADMINISTRATOR.md#where-the-key-may-be-sent) |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | 384-dim. `ingest.py` sizes the collection from the model; the server and `ingest.py` must use the same model |
 | `EMBEDDING_MODEL_DIR` | _(none)_ | Optional absolute path holding the model files; when set the model is never downloaded. Fill it with `python fetch_model.py --dest DIR`, check it with `--verify DIR` |
 | `SCHEMA_PATH` | `/knowledge/_schema.yaml` | Knowledge schema for validation |
@@ -118,8 +119,9 @@ python server.py validate '{"candidate":{"id":"DEV-NEW-001","knowledge_type":"ru
 The test suite is fully offline — no Qdrant, no network, and no embedding model
 required. It covers the ingest/server point-id contract, the shipped examples,
 and `process_validate`'s behaviour when the backend is unreachable, plus
-offline model loading (with a tiny model the tests build), `fetch_model.py`
-and `QDRANT_API_KEY_FILE`.
+offline model loading (with a tiny model the tests build), `fetch_model.py`,
+`QDRANT_API_KEY_FILE` and where the key may be sent (against local HTTP
+listeners on 127.0.0.1 only).
 
 ```bash
 pip install pytest

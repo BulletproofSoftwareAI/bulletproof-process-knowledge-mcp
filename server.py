@@ -13,6 +13,9 @@ Configuration via environment variables:
     QDRANT_URL          (default http://localhost:6333)
     QDRANT_API_KEY      (optional)
     QDRANT_API_KEY_FILE (optional — read the key from this file instead)
+    QDRANT_API_KEY_ALLOWED_HOSTS (optional — the only hosts the key is sent
+                         to; default for a key file: localhost, 127.0.0.1,
+                         ::1, qdrant. See docs/ADMINISTRATOR.md)
     EMBEDDING_MODEL     (default sentence-transformers/all-MiniLM-L6-v2)
     EMBEDDING_MODEL_DIR (optional — load the model from this absolute path,
                          never download it; see docs/ADMINISTRATOR.md)
@@ -30,14 +33,18 @@ import errno
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import getproxies
 
 import requests
 import yaml
+from urllib3.util import parse_url
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 # MCP SDK — defer import error to runtime so module is loadable for tests
@@ -71,10 +78,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 # ---------------------------------------------------------------------------
 # Shared with ingest.py: configuration errors, the offline embedding model
-# (EMBEDDING_MODEL_DIR) and credentials from files (QDRANT_API_KEY_FILE).
+# (EMBEDDING_MODEL_DIR), credentials from files (QDRANT_API_KEY_FILE) and
+# where the key may be sent (QDRANT_API_KEY_ALLOWED_HOSTS).
 #
 # ingest.py carries an identical copy of everything from here to the end of
-# secret_setting() (the Docker image ships server.py alone); the offline
+# qdrant_request() (the Docker image ships server.py alone); the offline
 # tests assert the two copies have the same source.
 # ---------------------------------------------------------------------------
 class ConfigError(RuntimeError):
@@ -279,6 +287,115 @@ def secret_setting(name: str) -> tuple[str | None, ConfigError | None]:
         return None, exc
 
 
+# Where the Qdrant key may be sent. QDRANT_API_KEY_ALLOWED_HOSTS (comma- or
+# whitespace-separated host names or IP literals, compared case-insensitively
+# and exactly; "[::1]" equals "::1") lists the only hosts a request carrying
+# the key may go to, whatever the scheme. Unset or blank, a key from
+# QDRANT_API_KEY_FILE may go to DEFAULT_QDRANT_ALLOWED_HOSTS (loopback, and
+# the stack's service name, which is also the Docker image's QDRANT_URL host),
+# and a key from QDRANT_API_KEY itself is not host-checked, as before: whoever
+# sets the environment holds that key already. Bound or not, a request
+# carrying the key never follows a redirect, and a host-checked one over plain
+# http never goes through a proxy (a proxy is not a listed host).
+QDRANT_ALLOWED_HOSTS_SETTING = "QDRANT_API_KEY_ALLOWED_HOSTS"
+DEFAULT_QDRANT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "::1", "qdrant")
+
+
+def _normalise_host(host: str) -> str:
+    """How allowed hosts and URL hosts compare: lower case, no IPv6 brackets."""
+    host = host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host.lower()
+
+
+def qdrant_key_hosts(name: str) -> tuple[str, ...] | None:
+    """The hosts the key `name` may be sent to; None when it is not host-checked.
+
+    QDRANT_API_KEY_ALLOWED_HOSTS, set to anything but blanks, binds a key from
+    either source to the hosts it lists (separators alone list none, so every
+    request carrying the key is refused). Unset or blank: a key from `name`_FILE
+    is bound to DEFAULT_QDRANT_ALLOWED_HOSTS, one from `name` is not checked.
+    """
+    raw = os.environ.get(QDRANT_ALLOWED_HOSTS_SETTING, "")
+    if raw.strip():
+        return tuple(_normalise_host(h) for h in re.split(r"[\s,]+", raw) if h)
+    if os.environ.get(f"{name}_FILE"):
+        return DEFAULT_QDRANT_ALLOWED_HOSTS
+    return None
+
+
+def check_qdrant_url(url: str, allowed: tuple[str, ...]) -> None:
+    """Raise ConfigError unless a request carrying the Qdrant key may go to url.
+
+    url must be http:// or https://, printable ASCII with no space or
+    backslash, with no user name, password or fragment, and its host must be in
+    `allowed`. The host is read by urllib.parse and by urllib3 (the parser
+    requests sends with), and the two must agree. No message contains the URL.
+    """
+    if not url or "\\" in url or any(not 0x21 <= ord(c) <= 0x7E for c in url):
+        raise ConfigError(
+            "QDRANT_URL must be printable ASCII with no spaces or backslashes; nothing was sent"
+        )
+    try:
+        split = urlsplit(url)
+        split_port = split.port
+        parsed = parse_url(url)
+    except ValueError:
+        raise ConfigError("QDRANT_URL is not a valid URL; nothing was sent") from None
+    if split.scheme not in ("http", "https") or (parsed.scheme or "").lower() != split.scheme:
+        raise ConfigError("QDRANT_URL must be http:// or https://; nothing was sent")
+    if "@" in split.netloc or parsed.auth is not None:
+        raise ConfigError(
+            "QDRANT_URL must not carry a user name or password (use QDRANT_API_KEY_FILE); "
+            "nothing was sent"
+        )
+    if "#" in url:
+        raise ConfigError("QDRANT_URL must not carry a fragment (#); nothing was sent")
+    host = _normalise_host(split.hostname or "")
+    if not host or host != _normalise_host(parsed.host or "") or split_port != parsed.port:
+        raise ConfigError("the host of QDRANT_URL cannot be read unambiguously; nothing was sent")
+    if host not in allowed:
+        raise ConfigError(
+            f"the host of QDRANT_URL is not in {QDRANT_ALLOWED_HOSTS_SETTING} (default for "
+            f"QDRANT_API_KEY_FILE: {', '.join(DEFAULT_QDRANT_ALLOWED_HOSTS)}); nothing was sent"
+        )
+
+
+class QdrantRedirectRefused(RuntimeError):
+    """Qdrant answered a request carrying the API key with a redirect (3xx).
+    It is not followed; the message names the status, never the target."""
+
+
+def qdrant_request(method: str, url: str, headers: dict, allowed: tuple[str, ...] | None, **kwargs):
+    """Send one Qdrant request: requests.<method>(url, headers=headers, **kwargs).
+
+    With an api-key header the request is never redirected: it is sent with
+    allow_redirects=False and a 3xx answer raises QdrantRedirectRefused. When
+    `allowed` is not None (the key is host-checked) check_qdrant_url must pass
+    first, or ConfigError is raised and nothing is sent; over plain http it then
+    goes direct, ignoring every proxy from the environment or system settings.
+    Without the header the request is sent exactly as before.
+    """
+    keyed = "api-key" in headers
+    if keyed:
+        if allowed is not None:
+            check_qdrant_url(url, allowed)
+            if urlsplit(url).scheme == "http":
+                # A None per key requests could take a proxy from, host-specific
+                # "<scheme>://<host>" keys included, removes each one.
+                kwargs["proxies"] = {k: None for k in (*getproxies(), "http", "https", "all")}
+        kwargs["allow_redirects"] = False
+    response = getattr(requests, method)(url, headers=headers, **kwargs)
+    if keyed and 300 <= response.status_code < 400:
+        raise QdrantRedirectRefused(
+            f"Qdrant answered HTTP {response.status_code} (a redirect) to a request carrying "
+            "the API key; it is not followed and nothing more was sent. Set QDRANT_URL to "
+            "the address Qdrant itself answers on"
+        )
+    return response
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -290,6 +407,9 @@ class Config:
     # held as QDRANT_API_KEY_ERROR: startup_check() exits on it and
     # _q_headers() refuses to build a request without the key.
     QDRANT_API_KEY, QDRANT_API_KEY_ERROR = secret_setting("QDRANT_API_KEY")
+    # The hosts the key may go to, or None when it is not host-checked (a key
+    # from QDRANT_API_KEY with QDRANT_API_KEY_ALLOWED_HOSTS unset).
+    QDRANT_API_KEY_HOSTS = qdrant_key_hosts("QDRANT_API_KEY")
     EMBEDDING_MODEL = os.environ.get(
         "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
     )
@@ -350,9 +470,9 @@ def q_search(
         body["filter"] = {
             "must": [{"key": "domain", "match": {"value": domain}}]
         }
-    r = requests.post(
-        f"{Config.QDRANT_URL}/collections/{COLLECTION}/points/search",
-        headers=_q_headers(), json=body, timeout=30,
+    r = qdrant_request(
+        "post", f"{Config.QDRANT_URL}/collections/{COLLECTION}/points/search",
+        _q_headers(), Config.QDRANT_API_KEY_HOSTS, json=body, timeout=30,
     )
     r.raise_for_status()
     return r.json().get("result", [])
@@ -366,9 +486,9 @@ def q_lookup(record_id: str, domain: str | None = None) -> dict | None:
     # Fast path: exact dotted domain lets us compute the deterministic point id
     if domain and "." in domain:
         point_id = str(uuid.uuid5(NAMESPACE, f"process_knowledge://{domain}/{record_id}"))
-        r = requests.get(
-            f"{Config.QDRANT_URL}/collections/{COLLECTION}/points/{point_id}?with_payload=true",
-            headers=_q_headers(), timeout=30,
+        r = qdrant_request(
+            "get", f"{Config.QDRANT_URL}/collections/{COLLECTION}/points/{point_id}?with_payload=true",
+            _q_headers(), Config.QDRANT_API_KEY_HOSTS, timeout=30,
         )
         if r.status_code == 200:
             return r.json().get("result")
@@ -384,9 +504,9 @@ def q_lookup(record_id: str, domain: str | None = None) -> dict | None:
     # page missed a record in the requested domain whenever more than one
     # page of same-id records from other domains came back first.
     for _ in range(_MAX_SCROLL_PAGES):
-        r = requests.post(
-            f"{Config.QDRANT_URL}/collections/{COLLECTION}/points/scroll",
-            headers=_q_headers(), json=body, timeout=30,
+        r = qdrant_request(
+            "post", f"{Config.QDRANT_URL}/collections/{COLLECTION}/points/scroll",
+            _q_headers(), Config.QDRANT_API_KEY_HOSTS, json=body, timeout=30,
         )
         r.raise_for_status()
         result = r.json().get("result", {})
@@ -730,10 +850,13 @@ def startup_check() -> None:
     """Fail at start on configuration that cannot work. Raises ConfigError.
 
     With EMBEDDING_MODEL_DIR set the model is loaded here, so a missing,
-    incomplete or unloadable directory stops the process before it serves.
+    incomplete or unloadable directory stops the process before it serves. A
+    host-checked key with a QDRANT_URL it may not go to stops it too.
     """
     if Config.QDRANT_API_KEY_ERROR is not None:
         raise ConfigError(str(Config.QDRANT_API_KEY_ERROR))
+    if Config.QDRANT_API_KEY and Config.QDRANT_API_KEY_HOSTS is not None:
+        check_qdrant_url(Config.QDRANT_URL, Config.QDRANT_API_KEY_HOSTS)
     if Config.EMBEDDING_MODEL_DIR:
         get_embedder()
 

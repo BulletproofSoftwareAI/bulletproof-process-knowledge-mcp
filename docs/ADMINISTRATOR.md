@@ -13,6 +13,7 @@ class at import time (`server.py`).
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant HTTP REST base URL. (The Docker image overrides this to `http://qdrant:6333`.) |
 | `QDRANT_API_KEY` | _(none)_ | Sent as the `api-key` header on every Qdrant request when set. |
 | `QDRANT_API_KEY_FILE` | _(none)_ | Read the key from this file instead of `QDRANT_API_KEY`; setting both is an error. See [Credentials from files](#credentials-from-files). |
+| `QDRANT_API_KEY_ALLOWED_HOSTS` | _(none)_ | The only hosts the key is sent to. Unset: `localhost`, `127.0.0.1`, `::1` and `qdrant` for a key from `QDRANT_API_KEY_FILE`; no host check for a key from `QDRANT_API_KEY`. See [Where the key may be sent](#where-the-key-may-be-sent). |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Model served by `fastembed` (ONNX) to embed queries, 384-dim. The value is the HuggingFace model identifier and is unchanged from the previous sentence-transformers implementation — existing collections stay compatible. `ingest.py` measures the vector size from the model when it creates the collection; the server and `ingest.py` must use the same model. |
 | `EMBEDDING_MODEL_DIR` | _(none)_ | Absolute path of a directory holding the `EMBEDDING_MODEL` files. When set, the model is loaded from it and never downloaded; a missing or incomplete directory stops the server at start. See [Running with no network](#running-with-no-network). |
 | `SCHEMA_PATH` | `/knowledge/_schema.yaml` | YAML schema used by `process_validate`. |
@@ -185,6 +186,66 @@ Kubernetes secret volumes present each key as a symlink (`key -> ..data/key`);
 point `QDRANT_API_KEY_FILE` at the resolved file (`..data/key`), or mount with
 `subPath`, since the symlink itself is refused.
 
+## Where the key may be sent
+
+The server and `ingest.py` send the key, as the `api-key` header, only where
+these rules allow. Every Qdrant request goes through one function,
+`qdrant_request()`, the same in both files.
+
+**Redirects, always.** A request carrying the key never follows a redirect,
+whatever the key's source: it is sent with `allow_redirects=False`, and a
+`3xx` answer is an error (`QdrantRedirectRefused: Qdrant answered HTTP 307 (a
+redirect) ...`). The message names the status, never the target or the key.
+The server logs it and returns `backend_unavailable`; `ingest.py` stops. Point
+`QDRANT_URL` at the address Qdrant itself answers on. A request with no key
+follows redirects as before.
+
+**Which hosts.** `QDRANT_API_KEY_ALLOWED_HOSTS` lists host names or IP literals,
+separated by commas or whitespace, compared case-insensitively and exactly
+(`[::1]` equals `::1`; `qdrant.` is not `qdrant`; no wildcards, no subnets).
+
+| Key from | `QDRANT_API_KEY_ALLOWED_HOSTS` | The key is sent to |
+|----------|--------------------------------|--------------------|
+| none | any | nothing is sent; behaviour unchanged |
+| `QDRANT_API_KEY` | unset or blank | whatever `QDRANT_URL` names, as before (redirects refused) |
+| `QDRANT_API_KEY_FILE` | unset or blank | `localhost`, `127.0.0.1`, `::1`, `qdrant` only |
+| either | set | only the hosts it lists; a value of separators alone lists none, so nothing is sent |
+
+The defaults are loopback and `qdrant`, the stack's service name and the host
+of the Docker image's own `QDRANT_URL` (`http://qdrant:6333`), so the image and
+a local install work with a key file and no other setting. To add a host, list
+the defaults you still need with it, for example
+`QDRANT_API_KEY_ALLOWED_HOSTS=qdrant,qdrant.internal.example`, or
+`host.docker.internal,qdrant` for a host-published Qdrant reached from a
+container. A key from plain `QDRANT_API_KEY` is not host-checked by default
+because whoever sets the environment holds that key already; set
+`QDRANT_API_KEY_ALLOWED_HOSTS` to bind it too.
+
+**What a host-checked key also requires.** `QDRANT_URL` must be `http://` or
+`https://`, printable ASCII with no space or backslash, with no user name,
+password or `#fragment`; its host is read by both `urllib.parse` and
+`urllib3` (the parser `requests` sends with), and the two must agree. Over
+plain `http://` the request goes direct: proxies from `HTTP_PROXY`,
+`ALL_PROXY`, any other `*_proxy` variable or the system settings are ignored,
+because a proxy is not a listed host and would see the key in clear text.
+Over `https://` proxies are used as before; the key travels inside TLS to the
+listed host.
+
+**Plain http.** Listing a host is the opt-in for sending the key to it over
+plain `http://` too. That suits the defaults and a container network such as
+the stack's; wherever the path leaves the machine or a private network, use
+`https://`.
+
+**Failures.** A `QDRANT_URL` the key may not go to stops the server at start
+(`configuration error: the host of QDRANT_URL is not in
+QDRANT_API_KEY_ALLOWED_HOSTS ...`, exit 2) and `ingest.py` (return 2,
+`--dry-run` included). The messages never contain the URL or the key, and
+nothing is sent.
+
+A single-label name such as `qdrant` resolves through Docker's embedded DNS
+inside a container, and through your resolver's search domains elsewhere.
+Leave it in the list only where that name means your Qdrant.
+
 ## Audit events (optional)
 
 When `AUDIT_BUS_URL` is set, every tool call POSTs a JSON event:
@@ -220,7 +281,9 @@ sensitive text in `query`/`candidate`, that text reaches the audit bus. Point
   no authentication of MCP callers — do not expose it directly to untrusted
   networks. Secure the transport/host boundary at the deployment layer.
 - **Secrets:** `QDRANT_API_KEY` is read from the environment, or from the file
-  `QDRANT_API_KEY_FILE` names, and never logged.
+  `QDRANT_API_KEY_FILE` names, and never logged. It never follows a redirect,
+  and a key from the file goes only to the hosts in
+  `QDRANT_API_KEY_ALLOWED_HOSTS` (see [Where the key may be sent](#where-the-key-may-be-sent)).
 
 ## Operations
 
@@ -252,6 +315,8 @@ traceback server-side via `logger.exception`.
 | First request hangs for ~30s+ | Embedding model downloading on demand (local install) | Pre-warm with any `query` call, or use the Docker image (model pre-baked). |
 | `configuration error: EMBEDDING_MODEL_DIR: ...` and exit 2 at start | Directory missing, not absolute, a symlink, or missing a model file | Run `python fetch_model.py --verify DIR`; refetch with `--dest` into a new directory. |
 | `configuration error: QDRANT_API_KEY_FILE: ...` and exit 2 at start | Key file missing, a symlink, readable by other users, group-writable, empty, or both `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` set | The message says which; e.g. `chmod 0440` the file and set only one of the two variables. |
+| `configuration error: the host of QDRANT_URL is not in QDRANT_API_KEY_ALLOWED_HOSTS ...` and exit 2 at start | A key is host-checked (it comes from `QDRANT_API_KEY_FILE`, or the setting is set) and `QDRANT_URL` names another host | Add the host: `QDRANT_API_KEY_ALLOWED_HOSTS=qdrant,<your host>`. See [Where the key may be sent](#where-the-key-may-be-sent). |
+| `backend_unavailable`; the log shows `QdrantRedirectRefused: Qdrant answered HTTP 3xx` | `QDRANT_URL` points at something that redirects (a proxy, `http` to `https`, a moved path) | Set `QDRANT_URL` to the final address; a request carrying the key never follows a redirect. |
 | `process_validate` reports `Unknown knowledge_type` | Schema not mounted / wrong `SCHEMA_PATH` | Mount `_schema.yaml` and point `SCHEMA_PATH` at it. |
 | `process_validate` never flags duplicates | Backend down (duplicate search is skipped silently) or `DUPLICATE_THRESHOLD` too high | Confirm Qdrant reachable; lower the threshold if needed. |
 | `MCP SDK not installed` on startup | `mcp` package missing | `pip install -r requirements.txt`. CLI test mode works without it. |

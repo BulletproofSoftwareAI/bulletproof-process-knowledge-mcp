@@ -86,6 +86,14 @@ no group write (group read is allowed). Setting both variables is an error.
 Errors name the variable and path, never the value. Details:
 [ADMINISTRATOR.md](docs/ADMINISTRATOR.md#credentials-from-files).
 
+A request carrying the key never follows a redirect. A key from
+`QDRANT_API_KEY_FILE` is sent only to the hosts in
+`QDRANT_API_KEY_ALLOWED_HOSTS` (default `localhost`, `127.0.0.1`, `::1`,
+`qdrant`), and over plain http never through a proxy; setting that variable
+binds a key from `QDRANT_API_KEY` too. A `QDRANT_URL` outside the list stops
+the server and `ingest.py` at start, and nothing is sent. Details:
+[ADMINISTRATOR.md](docs/ADMINISTRATOR.md#where-the-key-may-be-sent).
+
 ### Embedding model supply chain
 
 By default `fastembed` downloads the model from Hugging Face on first use, at

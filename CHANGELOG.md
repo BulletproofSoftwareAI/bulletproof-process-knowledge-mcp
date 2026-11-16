@@ -8,7 +8,35 @@ All notable changes to this project are documented here. The project follows
 ## Unreleased
 
 Everything here is opt-in: with none of the new settings, behaviour is
-unchanged. No dependency, pin or version changed.
+unchanged, except that a request carrying the Qdrant key no longer follows a
+redirect (see *Security*). No dependency, pin or version changed.
+
+### Security
+- **The Qdrant key goes only to an allowed host, and never follows a
+  redirect** (independent review, HIGH: the key read from
+  `QDRANT_API_KEY_FILE` was sent to whatever `QDRANT_URL` named, and
+  `requests` followed redirects with the `api-key` header kept). Every Qdrant
+  request in `server.py` (search, point lookup, scroll) and `ingest.py`
+  (collection read, delete, create, payload indexes, upsert) now goes through
+  `qdrant_request()`:
+  - **`QDRANT_API_KEY_ALLOWED_HOSTS`** (new; comma- or whitespace-separated,
+    compared case-insensitively and exactly) lists the only hosts the key may
+    go to. Unset, a key from `QDRANT_API_KEY_FILE` may go to `localhost`,
+    `127.0.0.1`, `::1` and `qdrant` (the stack's service name and the Docker
+    image's `QDRANT_URL` host); a key from `QDRANT_API_KEY` is not
+    host-checked, as before. Set, it binds a key from either source.
+  - A host-checked key also needs an `http(s)://` `QDRANT_URL` with no user
+    name, password, fragment, space or backslash, read alike by `urllib.parse`
+    and `urllib3`; over plain http it bypasses every environment and system
+    proxy. Outside the list the server exits 2 at start and `ingest.py`
+    returns 2 (`--dry-run` included); nothing is sent.
+  - **Behaviour change:** a request carrying the key, from either source, is
+    sent with `allow_redirects=False`; a `3xx` answer raises
+    `QdrantRedirectRefused`, whose message names the status only. Requests
+    with no key are unchanged.
+  - `fetch_model.py` sends no credential (it already checks each redirect hop
+    itself) and the audit POST to `AUDIT_BUS_URL` carries no key; neither
+    changed.
 
 ### Added
 - **`EMBEDDING_MODEL_DIR`: load the embedding model from a directory, with no
@@ -50,8 +78,10 @@ unchanged. No dependency, pin or version changed.
   the setting is not used) and *Credentials from files*.
 
 ### Tests
-- `tests/test_offline_model.py`, `tests/test_fetch_model.py` and
-  `tests/test_secret_files.py`. Model loading is tested with a tiny ONNX model
+- `tests/test_offline_model.py`, `tests/test_fetch_model.py`,
+  `tests/test_secret_files.py` and `tests/test_qdrant_key_origin.py` (real
+  HTTP listeners on 127.0.0.1 stand in for Qdrant and for the wrong host,
+  redirect target and proxy the key must never reach). Model loading is tested with a tiny ONNX model
   the tests build, with socket connections blocked; one further test embeds
   with the real model when `PK_TEST_REAL_MODEL_DIR` names a fetched directory
   (skipped in CI).

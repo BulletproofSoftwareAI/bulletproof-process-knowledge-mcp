@@ -88,11 +88,33 @@ RUN python -I /app/fetch_model.py --dest /opt/model
 ENV EMBEDDING_MODEL_DIR=/opt/model
 ```
 
-`--dest DIR` requires that `DIR` does not exist yet. It downloads into a
-staging directory beside it, refuses any file whose size or digest differs
+`--dest DIR` downloads into a staging directory beside `DIR`
+(`.DIR.partial-XXXXXXXX`), refuses any file whose size or digest differs
 (a download larger than the manifest says is cut off), follows redirects
 itself and refuses any hop that is not https (at most 5 hops), makes the result read-only (files `0444`, directory `0555`) and
-only then renames it to `DIR`; on failure nothing is left behind. It sends no
+only then renames it to `DIR`, atomically and never replacing anything there
+(`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL`
+on macOS), and fsyncs the parent; on failure nothing is left behind.
+
+It is safe to run again:
+
+- **`DIR` exists:** nothing is fetched or written. It is verified against the
+  manifest as `--verify` does; exit 0 (`already there: ...`) when it matches,
+  exit 1 when it does not, naming each difference and leaving `DIR` as it is.
+  Remove it yourself to fetch again; it is never overwritten or repaired.
+- **A run was killed:** the next run removes the staging it left:
+  only entries in `DIR`'s parent named exactly `.DIR.partial-` plus the eight
+  characters `tempfile` appends, that are real directories (not symbolic
+  links) and belong to the user running the tool. Anything else is left alone.
+  A kill after the rename leaves a complete `DIR`, which the rerun verifies.
+- **Two runs at once:** each run holds an exclusive `flock` on `DIR`'s parent;
+  a second run into the same directory exits 1 (`another fetch_model.py run is
+  using ...`) instead of touching the first one's staging.
+
+`--verify` stays read-only and removes nothing. `--generate-manifest FILE`
+follows the same rules beside `FILE` (`.FILE.partial-*` download staging,
+`.FILE.tmp-*` for the atomically replaced manifest) and no longer uses the
+system temporary directory. It sends no
 credentials: no Hugging Face token, and `~/.netrc` is never consulted. The
 only environment settings it honours are `HTTPS_PROXY` and
 `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`.

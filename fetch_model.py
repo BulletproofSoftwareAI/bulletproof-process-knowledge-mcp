@@ -9,7 +9,8 @@ Hugging Face commit it comes from, and the name, size and SHA-256 digest of
 every file.
 
 Usage:
-    python fetch_model.py --dest DIR      download into DIR (must not exist)
+    python fetch_model.py --dest DIR      download into DIR; if DIR exists, verify it
+                                          instead (exit 0 if it matches, 1 if not)
     python fetch_model.py --verify DIR    exit 0 only if DIR matches the manifest
     python fetch_model.py --generate-manifest FILE --revision COMMIT
                                           maintainer step: write a new manifest
@@ -25,14 +26,20 @@ Exit status: 0 success, 1 a download failed or the directory does not match,
 --dest downloads exactly the manifest's files into a staging directory beside
 DIR, checks each one's size and digest while it streams (a file larger than the
 manifest says is cut off), checks the whole directory again, makes it
-read-only, and only then renames it to DIR. On any failure nothing is left
-behind. It sends no credentials (no Hugging Face token, no ~/.netrc entry).
+read-only, and only then renames it to DIR, in one step that never replaces
+anything already there. On any failure nothing is left behind; staging a
+killed run left (.DIR.partial-XXXXXXXX beside DIR, a real directory owned by
+this user) is removed by the next run, which holds a lock on DIR's parent so
+two runs never trample each other. A rerun on an existing DIR fetches nothing:
+it exits 0 when DIR matches the manifest and 1, leaving DIR as it is, when it
+does not. It sends no credentials (no Hugging Face token, no ~/.netrc entry).
 --verify needs only the standard library.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import json
@@ -324,41 +331,199 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def fetch(manifest: dict, dest: Path | str, session=None) -> None:
-    """Download the manifest's files into the new directory dest, verified."""
+# ---------------------------------------------------------------------------
+# Staging beside the destination: one run at a time, stale staging removed,
+# an atomic no-replace publish.
+# ---------------------------------------------------------------------------
+
+# What tempfile.mkdtemp/mkstemp append to a prefix: 8 characters from
+# "abcdefghijklmnopqrstuvwxyz0123456789_" (CPython's _RandomNameSequence).
+_TEMPFILE_SUFFIX = "[a-z0-9_]{8}"
+# Linux renameat2(2) and macOS renamex_np(2) flags: fail if the target exists.
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_RENAME_EXCL = 0x00000004
+
+
+def _staging_name(base: str, kind: str) -> re.Pattern:
+    """The exact names this tool gives its staging beside `base`:
+    .<base>.partial-XXXXXXXX (directories) and .<base>.tmp-XXXXXXXX (files)."""
+    return re.compile(re.escape(f".{base}.{kind}-") + _TEMPFILE_SUFFIX)
+
+
+@contextlib.contextmanager
+def _exclusive(parent: Path):
+    """Hold an exclusive flock(2) on the directory `parent` for one run.
+
+    A second fetch_model.py writing into the same directory is refused rather
+    than allowed to remove the first one's staging. The lock goes with the
+    process, a kill included, and leaves nothing on disk.
+    """
+    import fcntl
+
+    try:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        raise FetchError(f"{parent} cannot be opened as a directory: {exc.strerror}") from None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FetchError(
+                f"another fetch_model.py run is using {parent}; try again when it has finished"
+            ) from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _remove_stale(parent_fd: int, parent: Path, base: str) -> None:
+    """Remove the staging a killed run of this tool left in `parent` for `base`.
+
+    Only entries named exactly as _staging_name() makes them, that are not
+    symbolic links (opened with O_NOFOLLOW relative to the locked parent),
+    that are the kind this tool creates there (a directory for "partial", a
+    regular file for "tmp") and that belong to this user. Anything else is
+    left alone. Called with _exclusive() held, so no live run's staging can
+    be among them.
+    """
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise FetchError("this platform cannot remove a directory without following links; "
+                         "refusing to clean up staging")
+    kinds = {"partial": _staging_name(base, "partial"), "tmp": _staging_name(base, "tmp")}
+    for name in sorted(os.listdir(parent_fd)):
+        kind = next((k for k, pattern in kinds.items() if pattern.fullmatch(name)), None)
+        if kind is None:
+            continue
+        is_dir = kind == "partial"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(name, flags | (os.O_DIRECTORY if is_dir else 0), dir_fd=parent_fd)
+        except OSError:
+            continue  # a symbolic link, or not the kind of entry this tool creates
+        try:
+            st = os.fstat(fd)
+            ours = st.st_uid == os.getuid() and (
+                stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)
+            )
+            if ours and is_dir:
+                os.fchmod(fd, 0o700)  # finished staging is read-only
+        finally:
+            os.close(fd)
+        if not ours:
+            continue
+        try:
+            if is_dir:
+                shutil.rmtree(name, dir_fd=parent_fd)
+            else:
+                os.unlink(name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise FetchError(f"cannot remove stale staging {parent / name}: {exc.strerror}") from None
+        print(f"fetch_model: removed stale staging {parent / name}", file=sys.stderr)
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """rename(2) that fails, atomically, with FileExistsError if dst exists.
+
+    renameat2(RENAME_NOREPLACE) on Linux, renamex_np(RENAME_EXCL) on macOS.
+    Where neither is available, or the filesystem lacks the flag, an lexists()
+    check then rename(2): that never replaces a file or a non-empty directory,
+    but could replace an empty directory created in between.
+    """
+    import ctypes
+
+    s, d = os.fsencode(src), os.fsencode(dst)
+    rc = None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            fn = libc.renameat2
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(_AT_FDCWD, s, _AT_FDCWD, d, _RENAME_NOREPLACE)
+        elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            fn = libc.renamex_np
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(s, d, _RENAME_EXCL)
+    except OSError:
+        rc = None
+    if rc == 0:
+        return
+    if rc is not None:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), str(dst))
+        if err not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err), str(dst))
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
+    os.rename(src, dst)
+
+
+def _publish(staging: Path, dest: Path) -> None:
+    """Move the verified staging directory to dest in one step that never
+    replaces anything at dest, then fsync the parent so the rename is durable."""
+    try:
+        _rename_noreplace(staging, dest)
+    except FileExistsError:
+        raise FetchError(f"{dest} appeared while fetching; not replacing it") from None
+    except OSError as exc:
+        raise FetchError(f"cannot move the verified download to {dest}: {exc.strerror}") from None
+    fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fetch(manifest: dict, dest: Path | str, session=None) -> bool:
+    """Download the manifest's files into the new directory dest, verified.
+
+    Returns True when it downloaded, False when dest already existed and
+    matched the manifest (nothing is fetched or written then). An existing
+    dest that does not match raises FetchError and is left as it is.
+    """
     dest = Path(dest)
-    if os.path.lexists(dest):
-        raise FetchError(f"{dest} exists; fetch into a directory that does not exist yet")
     if not dest.parent.is_dir():
         raise FetchError(f"{dest.parent} is not a directory")
-    own_session = session is None
-    if own_session:
-        session = _new_session()
-    staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.partial-", dir=dest.parent))
-    try:
-        for entry in manifest["files"]:
-            name = entry["name"]
-            size, sha = _stream(session, _file_url(manifest["source"], name), staging / name,
-                                name, entry["size"])
-            if size != entry["size"]:
-                raise FetchError(f"{name}: got {size} bytes, the manifest says {entry['size']}")
-            if sha != entry["sha256"]:
-                raise FetchError(f"{name}: sha256 {sha} does not match the manifest's {entry['sha256']}")
-        problems = verify_dir(staging, manifest)
-        if problems:
-            raise FetchError("; ".join(problems))
-        for entry in manifest["files"]:
-            os.chmod(staging / entry["name"], 0o444)
-        os.chmod(staging, 0o555)
+    with _exclusive(dest.parent) as parent_fd:
+        _remove_stale(parent_fd, dest.parent, dest.name)
         if os.path.lexists(dest):
-            raise FetchError(f"{dest} appeared while fetching; not replacing it")
-        os.rename(staging, dest)
-    except BaseException:
-        _remove_tree(staging)
-        raise
-    finally:
+            problems = verify_dir(dest, manifest)
+            if problems:
+                raise FetchError(
+                    f"{dest} exists but does not match the manifest, so it is left as it is "
+                    "(remove it to fetch again): " + "; ".join(problems)
+                )
+            return False
+        own_session = session is None
         if own_session:
-            session.close()
+            session = _new_session()
+        staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.partial-", dir=dest.parent))
+        try:
+            for entry in manifest["files"]:
+                name = entry["name"]
+                size, sha = _stream(session, _file_url(manifest["source"], name), staging / name,
+                                    name, entry["size"])
+                if size != entry["size"]:
+                    raise FetchError(f"{name}: got {size} bytes, the manifest says {entry['size']}")
+                if sha != entry["sha256"]:
+                    raise FetchError(f"{name}: sha256 {sha} does not match the manifest's {entry['sha256']}")
+            problems = verify_dir(staging, manifest)
+            if problems:
+                raise FetchError("; ".join(problems))
+            for entry in manifest["files"]:
+                os.chmod(staging / entry["name"], 0o444)
+            os.chmod(staging, 0o555)
+            _publish(staging, dest)
+        except BaseException:
+            _remove_tree(staging)
+            raise
+        finally:
+            if own_session:
+                session.close()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +558,20 @@ def generate_manifest(model: str, revision: str, out: Path | str, session=None,
     if nested:
         raise ManifestError(f"{model} needs files in subdirectories ({nested}); not supported")
 
+    out = Path(out)
+    if not out.parent.is_dir():
+        raise FetchError(f"{out.parent} is not a directory")
+    # Staging goes beside `out` (not the system temporary directory), under
+    # the same lock and stale-staging rule as --dest, so a killed run leaves
+    # nothing a rerun does not remove.
+    with _exclusive(out.parent) as parent_fd:
+        _remove_stale(parent_fd, out.parent, out.name)
+        return _generate_locked(description, repo, revision, out, session, endpoint,
+                                wanted, required)
+
+
+def _generate_locked(description: dict, repo: str, revision: str, out: Path, session,
+                     endpoint: str, wanted: set, required: set) -> dict:
     own_session = session is None
     if own_session:
         session = _new_session()
@@ -415,10 +594,11 @@ def generate_manifest(model: str, revision: str, out: Path | str, session=None,
 
         source = {"endpoint": endpoint, "repo": repo, "revision": revision}
         entries = []
-        with tempfile.TemporaryDirectory() as tmp:
+        staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.partial-", dir=out.parent))
+        try:
             for name in sorted(listed):
                 item = listed[name]
-                size, sha = _stream(session, _file_url(source, name), Path(tmp) / name, name,
+                size, sha = _stream(session, _file_url(source, name), staging / name, name,
                                     int(item["size"]))
                 if size != item["size"]:
                     raise FetchError(f"{name}: got {size} bytes, the repo lists {item['size']}")
@@ -426,6 +606,8 @@ def generate_manifest(model: str, revision: str, out: Path | str, session=None,
                 if lfs_oid is not None and lfs_oid != sha:
                     raise FetchError(f"{name}: sha256 {sha} differs from the repo's LFS oid {lfs_oid}")
                 entries.append({"name": name, "size": size, "sha256": sha})
+        finally:
+            _remove_tree(staging)
     finally:
         if own_session:
             session.close()
@@ -437,8 +619,7 @@ def generate_manifest(model: str, revision: str, out: Path | str, session=None,
         "total_size": sum(e["size"] for e in entries),
         "files": entries,
     })
-    out = Path(out)
-    tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{out.name}.tmp-", dir=out.parent)
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(manifest, indent=2) + "\n")
@@ -467,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
         "against model-manifest.json."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dest", metavar="DIR", help="download into DIR, which must not exist")
+    mode.add_argument("--dest", metavar="DIR", help="download into DIR; an existing DIR is verified instead, never replaced")
     mode.add_argument("--verify", metavar="DIR", help="exit 0 only if DIR matches the manifest")
     mode.add_argument("--generate-manifest", metavar="FILE",
                       help="maintainer step: write a manifest for --model at --revision")
@@ -509,11 +690,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        fetch(manifest, args.dest)
+        fetched = fetch(manifest, args.dest)
     except FetchError as exc:
         print(f"fetch_model: {exc}", file=sys.stderr)
         return 1
-    print(f"fetched {manifest['model']} into {args.dest} ({_summary(manifest)})")
+    if fetched:
+        print(f"fetched {manifest['model']} into {args.dest} ({_summary(manifest)})")
+    else:
+        print(f"already there: {args.dest} matches {args.manifest} ({_summary(manifest)}); "
+              "nothing fetched")
     return 0
 
 

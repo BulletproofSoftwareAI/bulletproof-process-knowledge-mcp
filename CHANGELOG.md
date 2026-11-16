@@ -51,6 +51,21 @@ redirect (see *Security*). No dependency, pin or version changed.
   `/tmp/...`; a Kubernetes Secret volume needs a `subPath` mount (or an
   init-container copy), as `..data` is a link.
 
+- **`fetch_model.py --dest` is safely repeatable** (independent review,
+  MEDIUM: a rerun after a completed run, or after a kill right after the
+  rename, exited 1 because `DIR` existed, and a kill earlier left
+  `.partial-*` staging forever). An existing `DIR` is verified against the
+  manifest instead: exit 0 with nothing fetched or written when it matches,
+  exit 1 leaving it untouched when it does not (never overwritten or
+  repaired). Stale staging this tool owns (exact name `.DIR.partial-` plus
+  tempfile's 8 characters, a real directory, the current user's) is removed
+  at start, under an exclusive `flock` on the parent that refuses a
+  concurrent run. The publish is an atomic no-replace rename (`renameat2`
+  `RENAME_NOREPLACE` / `renamex_np` `RENAME_EXCL`) followed by an fsync of the
+  parent. `--generate-manifest` stages beside its output under the same
+  rules instead of in the system temporary directory. `--verify` is
+  unchanged and read-only.
+
 ### Added
 - **`EMBEDDING_MODEL_DIR`: load the embedding model from a directory, with no
   network request.** For containers with no internet access. The server and
@@ -92,7 +107,9 @@ redirect (see *Security*). No dependency, pin or version changed.
 
 ### Tests
 - `tests/test_offline_model.py`, `tests/test_fetch_model.py`,
-  `tests/test_secret_files.py` and `tests/test_qdrant_key_origin.py` (real
+  `tests/test_secret_files.py`, `tests/test_secret_file_paths.py` (the shared
+  case table), `tests/test_fetch_model_rerun.py` (a SIGKILL sweep across five
+  kill points, each followed by a rerun) and `tests/test_qdrant_key_origin.py` (real
   HTTP listeners on 127.0.0.1 stand in for Qdrant and for the wrong host,
   redirect target and proxy the key must never reach). Model loading is tested with a tiny ONNX model
   the tests build, with socket connections blocked; one further test embeds

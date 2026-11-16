@@ -305,6 +305,19 @@ class TestProxies:
         assert elsewhere.requests == []
         assert qdrant.keys_received() == [secret]
 
+    def test_bound_key_skips_a_host_specific_proxy_variable(
+        self, filename, key_file, secret, qdrant, elsewhere, monkeypatch
+    ):
+        # urllib turns any <name>_proxy variable into a proxy for <name>, and
+        # requests looks up "http://<host>" before "http": overriding only the
+        # scheme keys would leave this one in place.
+        monkeypatch.setenv("http://127.0.0.1_proxy", elsewhere.url)
+        monkeypatch.setenv("QDRANT_URL", qdrant.url)
+        _, call = _keyed_call(filename, monkeypatch)
+        call()
+        assert elsewhere.requests == []
+        assert qdrant.keys_received() == [secret]
+
     def test_no_key_still_uses_environment_proxies(self, filename, qdrant, elsewhere, monkeypatch):
         monkeypatch.setenv("HTTP_PROXY", elsewhere.url)
         monkeypatch.setenv("http_proxy", elsewhere.url)

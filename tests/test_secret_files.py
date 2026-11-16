@@ -121,9 +121,12 @@ class TestReadSecret:
 
         monkeypatch.setattr(module.os, "open", counting_open)
         assert module.read_secret("QDRANT_API_KEY") == secret
-        assert len(calls) == 1
-        assert calls[0] & os.O_NOFOLLOW
-        assert calls[0] & os.O_NONBLOCK
+        # Every directory on the path is opened with O_DIRECTORY (see
+        # test_secret_file_paths.py); the file itself exactly once.
+        leaf = [flags for flags in calls if not flags & os.O_DIRECTORY]
+        assert len(leaf) == 1
+        assert leaf[0] & os.O_NOFOLLOW
+        assert leaf[0] & os.O_NONBLOCK
 
     # -- refusals -----------------------------------------------------------
 
@@ -319,7 +322,11 @@ class TestBadSecretStopsTheProcess:
 
 
 class TestSharedCodeIsIdentical:
-    @pytest.mark.parametrize("name", ["read_secret", "secret_setting"])
+    @pytest.mark.parametrize(
+        "name",
+        ["read_secret", "secret_setting", "_secret_path_components", "_open_secret_no_follow",
+         "_is_symlink_at"],
+    )
     def test_same_source_in_server_and_ingest(self, name):
         server = _load("server.py")
         ingest = _load("ingest.py")

@@ -38,6 +38,19 @@ redirect (see *Security*). No dependency, pin or version changed.
     itself) and the audit POST to `AUDIT_BUS_URL` carries no key; neither
     changed.
 
+- **No symbolic link anywhere in `QDRANT_API_KEY_FILE`'s path** (independent
+  review, MEDIUM: `O_NOFOLLOW` guarded only the last component, so
+  `/safe/link/key` through a directory link was followed). The path is made
+  absolute against the working directory but not resolved; `..` is refused;
+  each directory is opened with `O_DIRECTORY | O_NOFOLLOW` relative to the one
+  before, and the file relative to its directory with `O_NOFOLLOW |
+  O_NONBLOCK`. A refusal names the linked component's path, never the content.
+  A platform without `O_DIRECTORY` or `openat` refuses the variable. The rules
+  and case table (`tests/fixtures/secret-file-paths.json`, pinned copy) are
+  bulletproof-memory's. Consequences: on macOS give `/private/tmp/...`, not
+  `/tmp/...`; a Kubernetes Secret volume needs a `subPath` mount (or an
+  init-container copy), as `..data` is a link.
+
 ### Added
 - **`EMBEDDING_MODEL_DIR`: load the embedding model from a directory, with no
   network request.** For containers with no internet access. The server and

@@ -179,12 +179,77 @@ def load_offline_embedder(model_name: str, model_dir: str):
 MAX_SECRET_FILE_BYTES = 4096
 
 
+def _secret_path_components(file_var: str, path: str) -> list[str]:
+    """The components of `path`, made absolute against the working directory
+    (os.getcwd() is already physical) but NOT resolved: "" and "." dropped,
+    ".." refused, since its meaning depends on the links before it."""
+    if not path.startswith("/"):
+        path = os.getcwd() + "/" + path
+    parts = [c for c in path.split("/") if c not in ("", ".")]
+    if ".." in parts:
+        raise ConfigError(f"{file_var}: the path has a '..' component; give it without one")
+    return parts
+
+
+def _is_symlink_at(name: str, dir_fd: int) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _open_secret_no_follow(file_var: str, path: str) -> int:
+    """Open `path` read-only with no symbolic link in any component.
+
+    Walks one descriptor at a time from "/": each directory is opened relative
+    to the previous one with O_RDONLY | O_DIRECTORY | O_NOFOLLOW (openat(2)),
+    the file with O_NOFOLLOW | O_NONBLOCK, so nothing is resolved twice and no
+    component can be swapped for a link between a check and the open. The
+    refusal of a link names that component's path, never the content. Same
+    rules, and the same case table (tests/fixtures/secret-file-paths.json), as
+    bulletproof-memory's reader.
+    """
+    parts = _secret_path_components(file_var, path)
+    if not parts:
+        raise ConfigError(f"{file_var}: {path} is not a regular file")
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
+    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    try:
+        for i, name in enumerate(parts):
+            last = i == len(parts) - 1
+            try:
+                nfd = os.open(name, leaf_flags if last else dir_flags, dir_fd=fd)
+            except OSError as exc:
+                code = errno.errorcode.get(exc.errno or 0, "error")
+                # ELOOP (Linux, macOS), EMLINK (FreeBSD), ENOTDIR (O_DIRECTORY
+                # is checked first on some systems).
+                if (last and exc.errno in (errno.ELOOP, errno.EMLINK)) or (
+                    exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR) and _is_symlink_at(name, fd)
+                ):
+                    component = "/" + "/".join(parts[: i + 1])
+                    raise ConfigError(
+                        f"{file_var}: {component} is a symbolic link; no part of a secret "
+                        "file's path may be one (give the real path)"
+                    ) from None
+                raise ConfigError(f"{file_var}: {path} cannot be opened ({code})") from None
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def read_secret(name: str) -> str | None:
     """Credential `name` from the environment, or from the file `name`_FILE names.
 
-    An empty variable counts as unset; setting both is an error. The file is
-    opened once, with O_NOFOLLOW (a symlink is refused) and O_NONBLOCK (a FIFO
-    cannot stall start-up), and checked on that descriptor: a regular file of
+    An empty variable counts as unset; setting both is an error. No component
+    of the path may be a symbolic link and none may be '..': the path is walked
+    one directory at a time (_open_secret_no_follow), and the file is opened
+    once, relative to its verified directory, with O_NOFOLLOW and O_NONBLOCK (a
+    FIFO cannot stall start-up). It is checked on that descriptor: a regular file of
     at most MAX_SECRET_FILE_BYTES, no permission bit for other users and no
     group write; group read is allowed, for a secret shared through a group.
     One trailing newline (LF or CRLF) is stripped, and what remains must be a
@@ -198,19 +263,22 @@ def read_secret(name: str) -> str | None:
         return direct
     if direct is not None:
         raise ConfigError(f"{name} and {file_var} are both set; set only one of them")
-    nofollow = getattr(os, "O_NOFOLLOW", None)
-    nonblock = getattr(os, "O_NONBLOCK", None)
-    if nofollow is None or nonblock is None:
+    # Fail closed where the platform lacks what the walk needs: without
+    # O_NOFOLLOW a link would be followed, without O_NONBLOCK a FIFO could hang
+    # start-up, without O_DIRECTORY or openat(2) the directories of the path
+    # cannot be walked without following links.
+    for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY"):
+        if not isinstance(getattr(os, flag, None), int):
+            raise ConfigError(
+                f"{file_var}: this platform has no {flag}, so the file cannot be opened "
+                "safely; refusing to read it"
+            )
+    if os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd:
         raise ConfigError(
-            f"{file_var}: this platform lacks O_NOFOLLOW or O_NONBLOCK, so the file "
-            "cannot be opened safely; refusing to read it"
+            f"{file_var}: this platform cannot open a file relative to a directory, so the "
+            "file cannot be opened safely; refusing to read it"
         )
-    try:
-        fd = os.open(path, os.O_RDONLY | nofollow | nonblock | getattr(os, "O_CLOEXEC", 0))
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):  # EMLINK: O_NOFOLLOW on FreeBSD
-            raise ConfigError(f"{file_var}: {path} is a symbolic link, which is not followed") from None
-        raise ConfigError(f"{file_var}: cannot open {path}: {exc.strerror}") from None
+    fd = _open_secret_no_follow(file_var, path)
     try:
         st = os.fstat(fd)
         mode = stat.S_IMODE(st.st_mode)

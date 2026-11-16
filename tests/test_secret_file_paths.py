@@ -174,6 +174,8 @@ class TestOpensAndPlatform:
             return real_open(name, flags, *args, **kwargs)
 
         monkeypatch.setattr(module.os, "open", recording_open)
+        # The wrapper stands in for os.open, so it must count as dir_fd-capable.
+        monkeypatch.setattr(module.os, "supports_dir_fd", os.supports_dir_fd | {recording_open})
         assert module.read_secret("QDRANT_API_KEY") == VALUE
         parts = [c for c in path.split("/") if c]
         assert [name for name, _, _ in calls] == ["/", *parts]

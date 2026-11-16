@@ -166,7 +166,19 @@ supply it as a mounted secret, set `QDRANT_API_KEY_FILE` to the file's path
 instead. The file is opened once, with `O_NOFOLLOW` and `O_NONBLOCK`, and
 checked on the open descriptor; it must be:
 
-- a regular file, not a symlink, FIFO or directory;
+- reached with **no symbolic link anywhere in the path**, the file itself and
+  every directory above it, from `/` down. A relative path is taken from the
+  working directory; the path is not resolved: `.` and empty components are
+  ignored and a `..` component is refused. Each directory is opened in turn,
+  relative to the one before, with `O_DIRECTORY | O_NOFOLLOW` (`openat(2)`), so
+  the process must be able to open every directory on the path, and the file
+  is opened relative to its directory. A refusal names the variable and the
+  component that is a link, e.g. `QDRANT_API_KEY_FILE: /tmp is a symbolic link;
+  no part of a secret file's path may be one (give the real path)`, never the
+  content. A platform without `O_NOFOLLOW`, `O_NONBLOCK`, `O_DIRECTORY` or
+  `openat` refuses `QDRANT_API_KEY_FILE`. The rules and their case table
+  (`tests/fixtures/secret-file-paths.json`) are bulletproof-memory's;
+- a regular file, not a FIFO or directory;
 - at most 4096 bytes;
 - inaccessible to other users (no bit of `0o007`) and not group- or
   other-writable (no bit of `0o022`). Group read is allowed, so `0400`,
@@ -182,9 +194,25 @@ server exits with status 2 at start (`ingest.py` returns 2, `--dry-run`
 included); a request attempted anyway fails instead of going out without the
 key. Messages name the variable and the path, never the value.
 
-Kubernetes secret volumes present each key as a symlink (`key -> ..data/key`);
-point `QDRANT_API_KEY_FILE` at the resolved file (`..data/key`), or mount with
-`subPath`, since the symlink itself is refused.
+**Platform links.** On macOS, `/tmp`, `/var` and `/etc` are symbolic links
+into `/private`, so `/tmp/qdrant-key` is refused. Give the real path:
+`/private/tmp/qdrant-key` (`realpath` or `pwd -P` prints it). Docker and
+Compose secrets (`/run/secrets/<name>`) are regular files in a real directory
+and work as they are.
+
+**Kubernetes Secret volumes** publish each key as a link (`<mount>/<key>` →
+`..data/<key>`, and `..data` → a timestamped directory), so `<mount>/<key>`
+and `<mount>/..data/<key>` are both refused. Supported ways:
+
+- mount the key as a single file with `subPath` (`mountPath:
+  /run/secrets/qdrant-api-key`, `subPath: qdrant-api-key`). It is then a
+  regular file. Kubernetes does not update a `subPath` mount when the Secret
+  changes, so restart the pod to rotate;
+- or copy the key from the volume into an `emptyDir` with an init container,
+  `0400`.
+
+Pointing at the timestamped directory behind `..data` works only until the
+next update renames it.
 
 ## Where the key may be sent
 
@@ -314,7 +342,7 @@ traceback server-side via `logger.exception`.
 | `backend_unavailable` on every call | Wrong `QDRANT_URL`, Qdrant down, or missing collection | Verify URL/port; confirm `process_knowledge` exists in Qdrant. |
 | First request hangs for ~30s+ | Embedding model downloading on demand (local install) | Pre-warm with any `query` call, or use the Docker image (model pre-baked). |
 | `configuration error: EMBEDDING_MODEL_DIR: ...` and exit 2 at start | Directory missing, not absolute, a symlink, or missing a model file | Run `python fetch_model.py --verify DIR`; refetch with `--dest` into a new directory. |
-| `configuration error: QDRANT_API_KEY_FILE: ...` and exit 2 at start | Key file missing, a symlink, readable by other users, group-writable, empty, or both `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` set | The message says which; e.g. `chmod 0440` the file and set only one of the two variables. |
+| `configuration error: QDRANT_API_KEY_FILE: ...` and exit 2 at start | Key file missing, reached through a symbolic link (any component; macOS `/tmp` is one), readable by other users, group-writable, empty, or both `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` set | The message says which; e.g. `chmod 0440` the file and set only one of the two variables. |
 | `configuration error: the host of QDRANT_URL is not in QDRANT_API_KEY_ALLOWED_HOSTS ...` and exit 2 at start | A key is host-checked (it comes from `QDRANT_API_KEY_FILE`, or the setting is set) and `QDRANT_URL` names another host | Add the host: `QDRANT_API_KEY_ALLOWED_HOSTS=qdrant,<your host>`. See [Where the key may be sent](#where-the-key-may-be-sent). |
 | `backend_unavailable`; the log shows `QdrantRedirectRefused: Qdrant answered HTTP 3xx` | `QDRANT_URL` points at something that redirects (a proxy, `http` to `https`, a moved path) | Set `QDRANT_URL` to the final address; a request carrying the key never follows a redirect. |
 | `process_validate` reports `Unknown knowledge_type` | Schema not mounted / wrong `SCHEMA_PATH` | Mount `_schema.yaml` and point `SCHEMA_PATH` at it. |

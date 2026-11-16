@@ -120,6 +120,8 @@ class TestReadSecret:
             return real_open(path, flags, *args, **kwargs)
 
         monkeypatch.setattr(module.os, "open", counting_open)
+        # The wrapper stands in for os.open, so it must count as dir_fd-capable.
+        monkeypatch.setattr(module.os, "supports_dir_fd", os.supports_dir_fd | {counting_open})
         assert module.read_secret("QDRANT_API_KEY") == secret
         # Every directory on the path is opened with O_DIRECTORY (see
         # test_secret_file_paths.py); the file itself exactly once.

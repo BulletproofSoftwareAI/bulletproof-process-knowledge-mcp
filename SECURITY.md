@@ -79,8 +79,10 @@ response.
 
 `QDRANT_API_KEY` is read from the environment and never logged. Supply it via
 your MCP host configuration or container environment, not on the command line,
-or as a mounted secret file named by `QDRANT_API_KEY_FILE`. That file is
-opened once with `O_NOFOLLOW` and `O_NONBLOCK` and refused unless it is a
+or as a mounted secret file named by `QDRANT_API_KEY_FILE`. No component of
+that path may be a symbolic link or `..`: each directory is opened in turn
+with `O_DIRECTORY | O_NOFOLLOW` relative to the one before, and the file,
+relative to its directory, once with `O_NOFOLLOW` and `O_NONBLOCK`. It is refused unless it is a
 regular file of at most 4096 bytes with no permission bit for other users and
 no group write (group read is allowed). Setting both variables is an error.
 Errors name the variable and path, never the value. Details:

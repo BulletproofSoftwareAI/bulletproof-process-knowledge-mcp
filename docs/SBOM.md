@@ -1,5 +1,7 @@
 # Software Bill of Materials (SBOM)
 
+> **1.0.5 (2026-11-17):** no dependency changed. The CycloneDX root component version was set to 1.0.5; the component list is the 1.0.3 one.
+>
 > **1.0.4 (2026-11-14):** no dependency changed. The CycloneDX root component version was set to 1.0.4; the component list is the 1.0.3 one.
 >
 > **1.0.3 (2026-11-04):** security bumps mcp 1.28.1 → 1.30.0 (direct), h2 4.4.0 → 4.4.1 and PyJWT 2.14.0 → 2.15.1 (transitive); still 55 packages. In the CycloneDX file only those three components, the dependency refs that name them and the root version (1.0.3) changed; the three components were regenerated with the command below and given the PyPI digest of their pure wheel.

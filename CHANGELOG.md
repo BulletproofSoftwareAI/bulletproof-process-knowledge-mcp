@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
-## Unreleased
+## 1.0.5 — 2026-11-17
 
 Everything here is opt-in: with none of the new settings, behaviour is
 unchanged, except that a request carrying the Qdrant key no longer follows a

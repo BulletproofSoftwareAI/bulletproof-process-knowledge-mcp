@@ -5,6 +5,117 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## Unreleased
+
+Everything here is opt-in: with none of the new settings, behaviour is
+unchanged, except that a request carrying the Qdrant key no longer follows a
+redirect (see *Security*). No dependency, pin or version changed.
+
+### Security
+- **The Qdrant key goes only to an allowed host, and never follows a
+  redirect** (independent review, HIGH: the key read from
+  `QDRANT_API_KEY_FILE` was sent to whatever `QDRANT_URL` named, and
+  `requests` followed redirects with the `api-key` header kept). Every Qdrant
+  request in `server.py` (search, point lookup, scroll) and `ingest.py`
+  (collection read, delete, create, payload indexes, upsert) now goes through
+  `qdrant_request()`:
+  - **`QDRANT_API_KEY_ALLOWED_HOSTS`** (new; comma- or whitespace-separated,
+    compared case-insensitively and exactly) lists the only hosts the key may
+    go to. Unset, a key from `QDRANT_API_KEY_FILE` may go to `localhost`,
+    `127.0.0.1`, `::1` and `qdrant` (the stack's service name and the Docker
+    image's `QDRANT_URL` host); a key from `QDRANT_API_KEY` is not
+    host-checked, as before. Set, it binds a key from either source.
+  - A host-checked key also needs an `http(s)://` `QDRANT_URL` with no user
+    name, password, fragment, space or backslash, read alike by `urllib.parse`
+    and `urllib3`; over plain http it bypasses every environment and system
+    proxy. Outside the list the server exits 2 at start and `ingest.py`
+    returns 2 (`--dry-run` included); nothing is sent.
+  - **Behaviour change:** a request carrying the key, from either source, is
+    sent with `allow_redirects=False`; a `3xx` answer raises
+    `QdrantRedirectRefused`, whose message names the status only. Requests
+    with no key are unchanged.
+  - `fetch_model.py` sends no credential (it already checks each redirect hop
+    itself) and the audit POST to `AUDIT_BUS_URL` carries no key; neither
+    changed.
+
+- **No symbolic link anywhere in `QDRANT_API_KEY_FILE`'s path** (independent
+  review, MEDIUM: `O_NOFOLLOW` guarded only the last component, so
+  `/safe/link/key` through a directory link was followed). The path is made
+  absolute against the working directory but not resolved; `..` is refused;
+  each directory is opened with `O_DIRECTORY | O_NOFOLLOW` relative to the one
+  before, and the file relative to its directory with `O_NOFOLLOW |
+  O_NONBLOCK`. A refusal names the linked component's path, never the content.
+  A platform without `O_DIRECTORY` or `openat` refuses the variable. The rules
+  and case table (`tests/fixtures/secret-file-paths.json`, pinned copy) are
+  bulletproof-memory's. Consequences: on macOS give `/private/tmp/...`, not
+  `/tmp/...`; a Kubernetes Secret volume needs a `subPath` mount (or an
+  init-container copy), as `..data` is a link.
+
+- **`fetch_model.py --dest` is safely repeatable** (independent review,
+  MEDIUM: a rerun after a completed run, or after a kill right after the
+  rename, exited 1 because `DIR` existed, and a kill earlier left
+  `.partial-*` staging forever). An existing `DIR` is verified against the
+  manifest instead: exit 0 with nothing fetched or written when it matches,
+  exit 1 leaving it untouched when it does not (never overwritten or
+  repaired). Stale staging this tool owns (exact name `.DIR.partial-` plus
+  tempfile's 8 characters, a real directory, the current user's) is removed
+  at start, under an exclusive `flock` on the parent that refuses a
+  concurrent run. The publish is an atomic no-replace rename (`renameat2`
+  `RENAME_NOREPLACE` / `renamex_np` `RENAME_EXCL`) followed by an fsync of the
+  parent. `--generate-manifest` stages beside its output under the same
+  rules instead of in the system temporary directory. `--verify` is
+  unchanged and read-only.
+
+### Added
+- **`EMBEDDING_MODEL_DIR`: load the embedding model from a directory, with no
+  network request.** For containers with no internet access. The server and
+  `ingest.py` load `EMBEDDING_MODEL` with `fastembed`'s `specific_model_path`
+  (which skips the download step), `local_files_only=True` and the directory
+  as `cache_dir`, and set `HF_HUB_OFFLINE=1` and `HF_HUB_DISABLE_TELEMETRY=1`
+  first. The path must be absolute and a real directory holding the model
+  file, `config.json`, `special_tokens_map.json`, `tokenizer.json` and
+  `tokenizer_config.json` as non-empty regular files; otherwise the server
+  logs `configuration error: EMBEDDING_MODEL_DIR: ...` and exits 2 at start,
+  and `ingest.py` returns 2 before its first Qdrant request.
+- **`fetch_model.py` and `model-manifest.json`.** `--dest DIR` downloads the
+  model at image build time and checks every file's size and SHA-256 against
+  the committed manifest, which pins `sentence-transformers/all-MiniLM-L6-v2`
+  to commit `d13954661f83248295ba75c1ed411eef3b7b936e` of
+  `Qdrant/all-MiniLM-L6-v2-onnx`: five files, 91,102,036 bytes (86.9 MiB).
+  `--verify DIR` exits 0 only when the directory holds exactly those files
+  (an extra file fails) and neither they nor the directory are group- or
+  other-writable. `--dest` follows redirects itself and refuses any hop that
+  is not https. The `Dockerfile` copies `fetch_model.py` and
+  `model-manifest.json` into `/app/` (root-owned), so
+  `python -I /app/fetch_model.py --verify "$EMBEDDING_MODEL_DIR"` runs in the
+  image; a deployment that sets `EMBEDDING_MODEL_DIR` must run it at start, and
+  the directory must not be writable by the service user. `--generate-manifest FILE --revision COMMIT` is the
+  maintainer step that writes a new manifest.
+- **`QDRANT_API_KEY_FILE`: read the Qdrant key from a file.** Opened once with
+  `O_NOFOLLOW` and `O_NONBLOCK`; refused unless it is a regular file of at
+  most 4096 bytes with no permission bit for other users and no group write
+  (group read is allowed). One trailing newline is stripped; the rest must be
+  printable ASCII (a byte order mark is refused at start). Setting both
+  `QDRANT_API_KEY` and `QDRANT_API_KEY_FILE` is an error. A bad file stops
+  the server at start (exit 2) and `ingest.py` (return 2); errors name the
+  variable, never the value.
+
+### Documentation
+- `docs/ADMINISTRATOR.md`: new sections *Running with no network* (fetching,
+  verifying, read-only root filesystem, the cache variables to redirect when
+  the setting is not used) and *Credentials from files*.
+
+### Tests
+- `tests/test_offline_model.py`, `tests/test_fetch_model.py`,
+  `tests/test_secret_files.py`, `tests/test_secret_file_paths.py` (the shared
+  case table), `tests/test_fetch_model_rerun.py` (a SIGKILL sweep across five
+  kill points, each followed by a rerun) and `tests/test_qdrant_key_origin.py` (real
+  HTTP listeners on 127.0.0.1 stand in for Qdrant and for the wrong host,
+  redirect target and proxy the key must never reach). Model loading is tested with a tiny ONNX model
+  the tests build, with socket connections blocked; one further test embeds
+  with the real model when `PK_TEST_REAL_MODEL_DIR` names a fetched directory
+  (skipped in CI).
+
 ## 1.0.4 — 2026-11-14
 
 ### Security

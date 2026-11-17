@@ -32,6 +32,9 @@ USER appuser
 RUN python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='sentence-transformers/all-MiniLM-L6-v2')"
 
 COPY --chown=appuser:appuser server.py /app/server.py
+# Root-owned, so the service user cannot rewrite the manifest it checks against:
+# `python -I /app/fetch_model.py --verify "$EMBEDDING_MODEL_DIR"` (docs/ADMINISTRATOR.md).
+COPY fetch_model.py model-manifest.json /app/
 
 ENV PYTHONUNBUFFERED=1
 ENV QDRANT_URL=http://qdrant:6333

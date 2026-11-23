@@ -628,8 +628,10 @@ def audit(tool: str, args: dict, outcome: str, detail: dict | None = None) -> No
             },
             timeout=2,
         )
-    except Exception:
-        pass  # never let audit failure block tool response
+    except Exception as exc:
+        # Never let audit failure block the tool response, but say so: a lost audit event
+        # must not be silent. The class only: the message could name the bus URL.
+        logger.warning("audit event for %s not sent: %s", tool, type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -777,8 +779,11 @@ def tool_process_validate(raw: dict) -> dict:
                         "in_target_scope": in_scope,
                         "advice": "Consider whether this candidate is a true duplicate or a refinement",
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            # Skipped, not fatal (TestValidateOffline asserts no suggestion then), but logged:
+            # an empty list must not hide that the check never ran. The class only: the
+            # message could name the Qdrant URL.
+            logger.warning("duplicate check skipped: %s", type(exc).__name__)
 
     # Domain consistency
     # Present-but-not-a-string is an error whatever its truthiness: the old

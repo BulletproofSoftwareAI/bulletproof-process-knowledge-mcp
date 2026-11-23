@@ -176,6 +176,9 @@ python server.py validate '{
 - `valid` is `true` only when there are **zero** schema `errors`. Suggestions
   (duplicates / domain mismatches) are advisory and do **not** flip `valid` to
   false.
+- When the vector store does not answer, the duplicate check is skipped, not
+  fatal: the response has no duplicate suggestions, and the server logs
+  `duplicate check skipped: <exception class>` so the gap is visible.
 - If the schema file (`SCHEMA_PATH`) is missing or unparseable, `load_schema()`
   returns `{}`; unknown types then surface as an error. Keep the schema mounted.
 - A `knowledge_type` or `domain` key that is present with a value that is not a

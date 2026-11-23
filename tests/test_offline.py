@@ -682,3 +682,39 @@ class TestDockerfileBaseImagePinned:
         assert images, "no FROM line found"
         for image in images:
             assert re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", image), f"FROM {image} has no digest"
+
+
+# ---------------------------------------------------------------------------
+# No silent failures (Code Hardener scan of 46a08b8, ruff S110 at server.py:631, :780)
+# ---------------------------------------------------------------------------
+
+
+class TestFailuresAreNotSilent:
+    BUS = "http://127.0.0.1:1/bus-path-with-a-name"
+
+    def _lines(self, caplog):
+        return [r.getMessage() for r in caplog.records if r.name == "process-knowledge-mcp"]
+
+    def test_an_unreachable_audit_bus_is_logged_without_its_url(self, server, monkeypatch, caplog):
+        monkeypatch.setattr(server.Config, "AUDIT_BUS_URL", self.BUS, raising=False)
+        with caplog.at_level(logging.WARNING, logger="process-knowledge-mcp"):
+            server.audit("process_query", {"query": "x"}, "ok")  # still must not raise
+        assert self._lines(caplog) == ["audit event for process_query not sent: ConnectionError"]
+        assert all("bus-path-with-a-name" not in r.getMessage() for r in caplog.records)
+
+    def test_a_duplicate_check_that_cannot_run_is_logged(self, server, monkeypatch, caplog):
+        monkeypatch.setattr(server.Config, "SCHEMA_PATH", EXAMPLES / "_schema.yaml")
+        monkeypatch.setattr(server.Config, "AUDIT_BUS_URL", None, raising=False)
+
+        def down(*a, **k):
+            raise server.requests.ConnectionError(f"cannot reach {self.BUS}")
+
+        monkeypatch.setattr(server, "q_search", down)
+        candidate = {"id": "DEV-NEW-001", "knowledge_type": "rule", "name": "x", "condition": "y",
+                     "action": "z", "domain": "development.testing", "source": "manual",
+                     "effective_date": "2026-05-01", "status": "active"}
+        with caplog.at_level(logging.WARNING, logger="process-knowledge-mcp"):
+            out = server.tool_process_validate({"candidate": candidate, "target_domain": "development"})
+        assert out["valid"] is True and out["errors"] == [] and out["suggestions"] == []
+        assert self._lines(caplog) == ["duplicate check skipped: ConnectionError"]
+        assert "bus-path-with-a-name" not in json.dumps(out)

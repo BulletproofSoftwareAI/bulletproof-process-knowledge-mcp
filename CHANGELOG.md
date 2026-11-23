@@ -5,6 +5,17 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## Unreleased
+
+### Fixed
+- `process_validate` logs `duplicate check skipped: <exception class>` when
+  the vector-store search fails (it was `except Exception: pass`). The
+  response is unchanged: still no duplicate suggestions, still not fatal.
+- A failed audit-bus post is logged (`audit event for <tool> not sent`); it
+  still never blocks the tool response. Both log only the exception class,
+  never its message, which could name a URL. (Code Hardener scan of 46a08b8,
+  ruff S110 / bandit B110 at server.py:631 and :780.)
+
 ## 1.0.5 — 2026-11-17
 
 Everything here is opt-in: with none of the new settings, behaviour is

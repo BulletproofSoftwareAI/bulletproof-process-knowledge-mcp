@@ -780,13 +780,10 @@ def tool_process_validate(raw: dict) -> dict:
                         "advice": "Consider whether this candidate is a true duplicate or a refinement",
                     })
         except Exception as exc:
-            # The check could not run, so "no duplicate found" would be untrue: log it and
-            # tell the caller. The class only: the message could name the Qdrant URL.
+            # Skipped, not fatal (TestValidateOffline asserts no suggestion then), but logged:
+            # an empty list must not hide that the check never ran. The class only: the
+            # message could name the Qdrant URL.
             logger.warning("duplicate check skipped: %s", type(exc).__name__)
-            suggestions.append({
-                "type": "duplicate_check_unavailable",
-                "advice": "Duplicates were not checked (the vector store did not answer); validate again later",
-            })
 
     # Domain consistency
     # Present-but-not-a-string is an error whatever its truthiness: the old

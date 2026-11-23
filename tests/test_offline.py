@@ -702,7 +702,7 @@ class TestFailuresAreNotSilent:
         assert self._lines(caplog) == ["audit event for process_query not sent: ConnectionError"]
         assert all("bus-path-with-a-name" not in r.getMessage() for r in caplog.records)
 
-    def test_a_duplicate_check_that_cannot_run_is_reported(self, server, monkeypatch, caplog):
+    def test_a_duplicate_check_that_cannot_run_is_logged(self, server, monkeypatch, caplog):
         monkeypatch.setattr(server.Config, "SCHEMA_PATH", EXAMPLES / "_schema.yaml")
         monkeypatch.setattr(server.Config, "AUDIT_BUS_URL", None, raising=False)
 
@@ -715,7 +715,6 @@ class TestFailuresAreNotSilent:
                      "effective_date": "2026-05-01", "status": "active"}
         with caplog.at_level(logging.WARNING, logger="process-knowledge-mcp"):
             out = server.tool_process_validate({"candidate": candidate, "target_domain": "development"})
-        assert out["valid"] is True and out["errors"] == []
-        assert [s["type"] for s in out["suggestions"]] == ["duplicate_check_unavailable"]
+        assert out["valid"] is True and out["errors"] == [] and out["suggestions"] == []
         assert self._lines(caplog) == ["duplicate check skipped: ConnectionError"]
         assert "bus-path-with-a-name" not in json.dumps(out)

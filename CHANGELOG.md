@@ -8,10 +8,9 @@ All notable changes to this project are documented here. The project follows
 ## Unreleased
 
 ### Fixed
-- `process_validate` no longer reports "no duplicates" when the duplicate
-  check could not run: a failed vector-store search now adds a
-  `duplicate_check_unavailable` suggestion and logs `duplicate check skipped`
-  (it was `except Exception: pass`). `valid` is unchanged by it.
+- `process_validate` logs `duplicate check skipped: <exception class>` when
+  the vector-store search fails (it was `except Exception: pass`). The
+  response is unchanged: still no duplicate suggestions, still not fatal.
 - A failed audit-bus post is logged (`audit event for <tool> not sent`); it
   still never blocks the tool response. Both log only the exception class,
   never its message, which could name a URL. (Code Hardener scan of 46a08b8,

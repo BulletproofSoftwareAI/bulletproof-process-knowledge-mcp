@@ -1,5 +1,7 @@
 # Software Bill of Materials (SBOM)
 
+> **1.0.6 (2026-11-23):** no dependency changed. The CycloneDX root component version was set to 1.0.6; the component list is the 1.0.3 one.
+>
 > **1.0.5 (2026-11-17):** no dependency changed. The CycloneDX root component version was set to 1.0.5; the component list is the 1.0.3 one.
 >
 > **1.0.4 (2026-11-14):** no dependency changed. The CycloneDX root component version was set to 1.0.4; the component list is the 1.0.3 one.

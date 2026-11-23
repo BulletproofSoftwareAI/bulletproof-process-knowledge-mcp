@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
-## Unreleased
+## 1.0.6 — 2026-11-23
 
 ### Fixed
 - `process_validate` logs `duplicate check skipped: <exception class>` when

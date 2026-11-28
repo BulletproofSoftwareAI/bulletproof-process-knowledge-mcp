@@ -5,6 +5,16 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## Unreleased
+
+### Added
+- `compose.yaml`: a standalone stack with its own Qdrant (`qdrant/qdrant:v1.20.0`, pinned
+  by digest, published on `127.0.0.1:${PKM_QDRANT_PORT:-6333}`) and, in the `tools`
+  profile, `ingest` and `server` built from the Dockerfile. `docker compose run --rm -T
+  server` is the MCP server on stdio. The Quick Start starts Qdrant with it in place of
+  the unpinned `docker run ... qdrant/qdrant`, and the README links the suite's shared
+  port table.
+
 ## 1.0.6 — 2026-11-23
 
 ### Fixed

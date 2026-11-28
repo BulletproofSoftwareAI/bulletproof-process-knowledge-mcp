@@ -313,8 +313,10 @@ When `AUDIT_BUS_URL` is set, every tool call POSTs a JSON event:
 `outcome` is one of: `ok`, `validation_error`, `backend_error`, `not_found`.
 The POST is **best-effort and synchronous**: the tool call waits for it, up to
 a 2-second connect timeout plus a 2-second read timeout, so a slow or
-unreachable bus delays each call by up to about 4 seconds. Any failure is
-swallowed and never fails the tool response. Note that `arguments` echoes the raw tool input; if callers pass
+unreachable bus delays each call by up to about 4 seconds. A failure never
+fails the tool response; the server logs `audit event for <tool> not sent:
+<exception class>` (the class only, never the message, which could name the
+URL). Note that `arguments` echoes the raw tool input; if callers pass
 sensitive text in `query`/`candidate`, that text reaches the audit bus. Point
 `AUDIT_BUS_URL` only at a trusted sink.
 
@@ -324,8 +326,9 @@ sensitive text in `query`/`candidate`, that text reaches the audit bus. Point
   length/range bounds (`query` ≤ 2000 chars, `limit` 1–50, `candidate`
   ≤ 50,000 chars as JSON, ids and domains ≤ 200 chars).
 - **Error sanitization:** internal exceptions are converted to typed error
-  responses (`internal_error` for anything unexpected). Backend error messages are truncated to 200 characters; stack
-  traces are logged server-side, never returned to the caller.
+  responses (`backend_unavailable`, or `internal_error` for anything
+  unexpected). Nothing from an exception is returned to the caller: backend
+  error messages and stack traces are logged server-side only.
 - **Non-root container:** the Docker image runs as `appuser` (UID 10001).
 - **No caller auth:** MCP stdio trusts the launching host. This server performs
   no authentication of MCP callers — do not expose it directly to untrusted
@@ -347,7 +350,7 @@ python server.py query '{"query":"ping","limit":1}'
 ```
 
 - A `results` array (possibly empty) ⇒ Qdrant reachable and collection present.
-- `{"error":"backend_unavailable", ...}` ⇒ check `QDRANT_URL`, `QDRANT_API_KEY`,
+- `{"error":"backend_unavailable"}` ⇒ check `QDRANT_URL`, `QDRANT_API_KEY`,
   network, and that the `process_knowledge` collection exists.
 
 ### Logs
@@ -368,7 +371,7 @@ traceback server-side via `logger.exception`.
 | `configuration error: the host of QDRANT_URL is not in QDRANT_API_KEY_ALLOWED_HOSTS ...` and exit 2 at start | A key is host-checked (it comes from `QDRANT_API_KEY_FILE`, or the setting is set) and `QDRANT_URL` names another host | Add the host: `QDRANT_API_KEY_ALLOWED_HOSTS=qdrant,<your host>`. See [Where the key may be sent](#where-the-key-may-be-sent). |
 | `backend_unavailable`; the log shows `QdrantRedirectRefused: Qdrant answered HTTP 3xx` | `QDRANT_URL` points at something that redirects (a proxy, `http` to `https`, a moved path) | Set `QDRANT_URL` to the final address; a request carrying the key never follows a redirect. |
 | `process_validate` reports `Unknown knowledge_type` | Schema not mounted / wrong `SCHEMA_PATH` | Mount `_schema.yaml` and point `SCHEMA_PATH` at it. |
-| `process_validate` never flags duplicates | Backend down (duplicate search is skipped silently) or `DUPLICATE_THRESHOLD` too high | Confirm Qdrant reachable; lower the threshold if needed. |
+| `process_validate` never flags duplicates | Backend down (the duplicate search is skipped; the log shows `duplicate check skipped: <exception class>`) or `DUPLICATE_THRESHOLD` too high | Confirm Qdrant reachable; lower the threshold if needed. |
 | `MCP SDK not installed` on startup | `mcp` package missing | `pip install -r requirements.txt`. CLI test mode works without it. |
 | Container runs as root | Old image | Rebuild; verify `docker run --rm --entrypoint sh <img> -c 'id -un'` → `appuser`. |
 

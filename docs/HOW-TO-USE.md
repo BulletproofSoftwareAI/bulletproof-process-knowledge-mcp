@@ -4,7 +4,7 @@ This server exposes exactly three MCP tools. Every tool input is validated with
 [Pydantic](https://docs.pydantic.dev); invalid input returns a typed
 `{"error":"invalid_arguments", "detail": [...]}` response rather than throwing;
 any other unexpected failure returns `{"error":"internal_error"}`.
-Backend (Qdrant) failures return `{"error":"backend_unavailable", ...}`.
+Backend (Qdrant) failures return `{"error":"backend_unavailable"}`.
 
 All examples below use the CLI test mode (`python server.py <cmd> '<json>'`),
 which calls the identical dispatch path as the MCP tools. From an MCP host you

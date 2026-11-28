@@ -56,7 +56,7 @@ pip install -r requirements.lock.txt   # 55 packages, all pinned, sha256 hash-lo
 ```bash
 docker build -t process-knowledge-mcp .
 
-# Qdrant running on the host (e.g. `docker run -p 6333:6333 qdrant/qdrant`):
+# Qdrant running on the host (e.g. `docker compose up -d qdrant` from this repo):
 docker run --rm -i \
   --add-host=host.docker.internal:host-gateway \
   -e QDRANT_URL=http://host.docker.internal:6333 \

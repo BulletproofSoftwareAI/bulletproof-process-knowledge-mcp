@@ -1,0 +1,56 @@
+# Standalone stack for bulletproof-process-knowledge-mcp: its own Qdrant, plus the
+# MCP server and the ingester built from this repo's Dockerfile.
+#
+#   docker compose up -d qdrant        # Qdrant on 127.0.0.1:${PKM_QDRANT_PORT:-6333}
+#   docker compose run --rm ingest     # load ./examples/knowledge (or $KNOWLEDGE_DIR)
+#   docker compose run --rm -T server  # the MCP server on stdio (what an MCP host runs)
+#   docker compose down                # stop; add -v to delete the Qdrant data too
+#
+# `server` and `ingest` are in the `tools` profile, so `docker compose up` starts only
+# Qdrant; `docker compose run` starts a profiled service on demand. The local Qdrant has
+# no API key and publishes its port on 127.0.0.1 only. Port table for the whole suite:
+# https://github.com/BulletproofSoftwareAI/bulletproof-marketplace/blob/main/PORTS.md
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+    ports:
+      - "127.0.0.1:${PKM_QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  server:
+    build: .
+    profiles: ["tools"]
+    stdin_open: true
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      SCHEMA_PATH: /knowledge/_schema.yaml
+    volumes:
+      - "${KNOWLEDGE_DIR:-./examples/knowledge}:/knowledge:ro"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+
+  ingest:
+    build: .
+    profiles: ["tools"]
+    # The image ships server.py only; the ingester is mounted from this checkout.
+    command: ["python", "/app/ingest.py", "--knowledge-root", "/knowledge"]
+    environment:
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - ./ingest.py:/app/ingest.py:ro
+      - "${KNOWLEDGE_DIR:-./examples/knowledge}:/knowledge:ro"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+
+volumes:
+  qdrant-data:

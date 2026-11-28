@@ -24,8 +24,10 @@ to verify the whole path end to end.
 ```bash
 pip install -r requirements.txt
 
-# 1. Start Qdrant (skip if you already run one)
-docker run -d --name qdrant -p 6333:6333 qdrant/qdrant
+# 1. Start Qdrant (skip if you already run one). compose.yaml pins the image by
+#    digest and publishes it on 127.0.0.1:6333 (PKM_QDRANT_PORT=<port> to move it,
+#    then export QDRANT_URL=http://localhost:<port>).
+docker compose up -d qdrant
 
 # 2. Inspect what would be written — contacts nothing
 python ingest.py --knowledge-root examples/knowledge --dry-run
@@ -43,6 +45,20 @@ Then replace `examples/knowledge/` with your own YAML and re-run `ingest.py`.
 Re-ingesting is idempotent: point ids are derived deterministically from
 `{domain}/{id}`, so a record with an unchanged domain and id is updated in
 place. Use `--recreate` to drop and rebuild the collection from scratch.
+
+### All in Docker (no Python on the host)
+
+```bash
+docker compose up -d qdrant        # Qdrant, pinned by digest, on 127.0.0.1:6333
+docker compose run --rm ingest     # builds the image, loads ./examples/knowledge
+docker compose run --rm -T server  # the MCP server on stdio: what an MCP host runs
+docker compose down -v             # stop and delete the Qdrant data
+```
+
+`KNOWLEDGE_DIR=/path/to/knowledge` points `ingest` and `server` at your own corpus
+(it must hold a `_schema.yaml`). Ports used across the suite are listed in the
+[shared port table](https://github.com/BulletproofSoftwareAI/bulletproof-marketplace/blob/main/PORTS.md);
+this server speaks stdio and opens no port of its own.
 
 ### Authoring knowledge
 
@@ -100,7 +116,8 @@ default (`QDRANT_URL=http://qdrant:6333`), so no `-e QDRANT_URL` is needed:
 
 ```
 docker network create pk-net
-docker run -d --name qdrant --network pk-net qdrant/qdrant
+docker run -d --name qdrant --network pk-net \
+  qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
 docker run --rm -i --network pk-net \
   -e QDRANT_API_KEY="$QDRANT_API_KEY" \
   -v /path/to/knowledge:/knowledge:ro \

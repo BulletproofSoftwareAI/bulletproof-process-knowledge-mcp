@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
-## Unreleased
+## 1.0.7 — 2026-11-28
 
 ### Added
 - `compose.yaml`: a standalone stack with its own Qdrant (`qdrant/qdrant:v1.20.0`, pinned

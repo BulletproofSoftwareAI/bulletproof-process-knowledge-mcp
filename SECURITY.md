@@ -72,8 +72,8 @@ When `AUDIT_BUS_URL` is set, every tool invocation POSTs an event whose
 `query` or `candidate`, that text reaches the audit sink. Point `AUDIT_BUS_URL`
 only at a trusted destination. Delivery is best-effort and synchronous: each
 tool call waits for the POST, up to a 2-second connect timeout plus a 2-second
-read timeout, before it returns. Failures are swallowed and never fail a tool
-response.
+read timeout, before it returns. A failure never fails a tool response; it is
+logged as `audit event for <tool> not sent: <exception class>`.
 
 ### Secrets
 

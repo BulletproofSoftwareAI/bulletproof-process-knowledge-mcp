@@ -9,7 +9,12 @@
 
 - **Python 3.12** (the version CI, the hash lock and the Docker image use; 3.11 is untested).
 - **A Qdrant instance** reachable over HTTP REST with a `process_knowledge`
-  collection populated with 384-dimension vectors.
+  collection populated with 384-dimension vectors. This repository provides
+  both: `docker compose up -d qdrant` starts a digest-pinned Qdrant on
+  `127.0.0.1:6333` ([`compose.yaml`](../compose.yaml)), and
+  [`ingest.py`](../ingest.py) creates and loads the collection
+  (`python ingest.py --knowledge-root examples/knowledge`); see the
+  [README Quick Start](../README.md#quick-start).
 - On first run the server downloads the `sentence-transformers/all-MiniLM-L6-v2`
   model (~90 MB). The Docker image pre-bakes it at build time. For a host or
   image with no network at run time, fetch it once with
@@ -109,9 +114,10 @@ python server.py validate '{"candidate":{"id":"DEV-NEW-001","knowledge_type":"ru
 ```
 
 If Qdrant is unreachable, `query`/`lookup` return a typed
-`{"error":"backend_unavailable", ...}` response rather than a stack trace.
+`{"error":"backend_unavailable"}` response rather than a stack trace.
 `validate` still performs schema checks even with the backend down (duplicate
-detection is skipped silently).
+detection is skipped, and the server logs `duplicate check skipped: <exception
+class>`).
 
 ## Registering with an MCP host
 

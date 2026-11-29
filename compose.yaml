@@ -1,5 +1,5 @@
 # Standalone stack for bulletproof-process-knowledge-mcp: its own Qdrant, plus the
-# MCP server and the ingester built from this repo's Dockerfile.
+# MCP server and the ingester, which run this repo's release image (pinned by digest below).
 #
 #   docker compose up -d qdrant        # Qdrant on 127.0.0.1:${PKM_QDRANT_PORT:-6333}
 #   docker compose run --rm ingest     # load ./examples/knowledge (or $KNOWLEDGE_DIR)

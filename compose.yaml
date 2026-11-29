@@ -1,5 +1,5 @@
 # Standalone stack for bulletproof-process-knowledge-mcp: its own Qdrant, plus the
-# MCP server and the ingester built from this repo's Dockerfile.
+# MCP server and the ingester, which run this repo's release image (pinned by digest below).
 #
 #   docker compose up -d qdrant        # Qdrant on 127.0.0.1:${PKM_QDRANT_PORT:-6333}
 #   docker compose run --rm ingest     # load ./examples/knowledge (or $KNOWLEDGE_DIR)
@@ -26,7 +26,8 @@ services:
     restart: unless-stopped
 
   server:
-    build: .
+    # The published release image, pinned by digest (built from this repo's release tag).
+    image: ghcr.io/bulletproofsoftware-ai/bulletproof-process-knowledge-mcp:1.0.7@sha256:5d16661ea301296321f23ad23973ecef6c98e6555c27cabd4e591902231b037d
     profiles: ["tools"]
     stdin_open: true
     environment:
@@ -39,7 +40,8 @@ services:
         condition: service_healthy
 
   ingest:
-    build: .
+    # The published release image, pinned by digest (built from this repo's release tag).
+    image: ghcr.io/bulletproofsoftware-ai/bulletproof-process-knowledge-mcp:1.0.7@sha256:5d16661ea301296321f23ad23973ecef6c98e6555c27cabd4e591902231b037d
     profiles: ["tools"]
     # The image ships server.py only; the ingester is mounted from this checkout.
     command: ["python", "/app/ingest.py", "--knowledge-root", "/knowledge"]

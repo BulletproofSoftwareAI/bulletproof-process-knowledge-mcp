@@ -50,7 +50,7 @@ place. Use `--recreate` to drop and rebuild the collection from scratch.
 
 ```bash
 docker compose up -d qdrant        # Qdrant, pinned by digest, on 127.0.0.1:6333
-docker compose run --rm ingest     # builds the image, loads ./examples/knowledge
+docker compose run --rm ingest     # pulls the published image, loads ./examples/knowledge
 docker compose run --rm -T server  # the MCP server on stdio: what an MCP host runs
 docker compose down -v             # stop and delete the Qdrant data
 ```

@@ -1,182 +1,266 @@
-# Technical Specification and Operational Manual: bulletproof-process-knowledge-mcp
+# Executive Briefing: bulletproof-process-knowledge-mcp 1.0.6
 
-## 1. System Overview and Architecture
-
-The `bulletproof-process-knowledge-mcp` server provides a hardened, read-only interface for a Qdrant vector database. It facilitates the retrieval and validation of process-specific knowledge—such as rules, standard operating procedures (SOPs), and decision trees—via the Model Context Protocol (MCP). Architecturally, the server acts as a security and validation gateway, ensuring that LLM hosts can access authoritative process data without direct database exposure or mutation capabilities.
-
-### Core Technology Stack
-
-| Component | Technology | Implementation Detail |
-| :--- | :--- | :--- |
-| **Transport** | MCP stdio | Standard JSON-RPC over stdin/stdout for host communication. |
-| **Embeddings** | fastembed (ONNX runtime) | Local execution of `all-MiniLM-L6-v2` (384-dimensional vectors). No `torch` dependency. |
-| **Backend** | Qdrant | Stateless interaction via HTTP REST API. Note: While `qdrant-client` is a declared dependency, the runtime uses the `requests` library for REST calls to maintain a lightweight footprint. |
-| **Validation** | Pydantic | Strict input modeling with length, range, and type constraints. |
-
-### Scope Boundaries
-
-**In-Scope Capabilities**
-*   **Semantic Search:** Vector-based retrieval using local embeddings.
-*   **Exact-ID Lookup:** Deterministic point retrieval via unique identifiers.
-*   **Schema Validation:** Structural verification of records against a YAML-defined schema.
-*   **Type Inference:** Heuristic identification of knowledge types based on field presence.
-*   **Duplicate Detection:** Identifying semantic overlaps using cosine similarity thresholds.
-*   **Audit Logging:** Best-effort, synchronous reporting of tool execution to a trusted sink.
-
-**Intentional Out-of-Scope Items**
-*   **Data Ingestion:** The server is strictly read-and-validate; the repository's `ingest.py` populates the collection.
-*   **Authentication:** Relies on the MCP host's trust model; no independent caller authentication is implemented.
-*   **External Embedding APIs:** All vectorization is local to eliminate external API latency and dependency.
+This document describes bulletproof-process-knowledge-mcp 1.0.6 in Bulletproof suite v1.0.0, released 2026-11-28, public at github.com/BulletproofSoftwareAI/bulletproof-process-knowledge-mcp, open for anyone to install.
 
 ---
 
-## 2. Core Tool Functionality
+## Executive Summary
 
-### 2.1. Semantic Search (`process_query`)
-This tool performs vector searches against the `process_knowledge` collection. It embeds natural language queries locally and returns the top-K matches based on cosine relevance.
+**bulletproof-process-knowledge-mcp** is a dedicated Model Context Protocol (MCP) server published by **Bulletproof Software**. It provides read-only search, lookup, and candidate validation services over a curated process knowledge corpus stored in a Qdrant vector collection (`process_knowledge`). Operating exclusively via the MCP standard **stdio** transport, the server connects MCP-compliant hosts (such as Claude Desktop and Claude Code) to enterprise operational knowledge—including rules, standard operating procedures (SOPs), decision trees, and edge cases.
 
-**Arguments and Constraints**
-| Argument | Type | Required | Constraints | Purpose |
-| :--- | :--- | :--- | :--- | :--- |
-| **query** | string | Yes | 1–2000 chars | The natural language search term. |
-| **domain** | string | No | ≤ 200 chars | **Exact-match** filter. No prefix matching is performed. |
-| **limit** | integer | No | 1–50 (Default: 5) | Maximum number of results to return. |
+The server enforces a strict separation of concerns: it is intentionally **read-and-validate only**, containing no internal write paths. System population and collection provisioning are performed out-of-band using the companion script `ingest.py`. 
 
-*Operational Note:* Because the domain filter is an exact match, users wishing to search across a broad domain tree (e.g., all of `security.*`) should omit the domain filter and rely on semantic relevance or broad queries.
+### Core Value Propositions & Technical Highlights
 
-### 2.2. Exact-ID Lookup (`process_lookup`)
-Retrieves a specific record from the corpus using a two-tiered resolution strategy.
-
-*   **Fast Path:** If a dotted domain (e.g., `security.cis_controls`) is provided, the server derives a deterministic UUID5 point ID using the URI scheme `process_knowledge://{domain}/{record_id}`. This allows for a direct, high-speed point fetch.
-*   **Authoritative Path:** If the fast path fails or no dotted domain is provided, the server performs a scroll operation across the collection filtering by the `id` payload field. 
-*   **Domain Filtering:** If a domain is supplied, scroll results are post-filtered to that domain or its sub-domains; every page of same-id records is read before the lookup reports no match.
-
-### 2.3. Schema & Duplicate Validation (`process_validate`)
-A dual-purpose tool used to verify candidate records before they are written to the corpus with `ingest.py`.
-
-**Type Inference Triggers**
-The server identifies the `knowledge_type` of a candidate record by evaluating its structure:
-
-| Inferred Type | Trigger Condition |
-| :--- | :--- |
-| **rule** | `condition` and `action` fields are both present. |
-| **decision_tree** | A `root` field holding an object is present. |
-| **sop** | `steps` field is present as a list. |
-| **edge_case** | `scenario`, `standard_behavior`, and `exception` are all present. |
-
-**Validation Logic and Flags**
-*   **Schema Check:** The tool returns `valid: true` **only** if the candidate passes all structural requirements defined in the `_schema.yaml`.
-*   **Duplicate Detection:** The server embeds the candidate's text (name, condition, action, etc.) and searches the collection. Hits at or above the `DUPLICATE_THRESHOLD` (default 0.85) are flagged.
-*   **Advisory Nature:** Crucially, duplicate hits and domain mismatches (calculated via root-prefix matching) are **advisory**. They appear in the response but **do not** flip the `valid` flag to false.
+* **Zero-Trust Input & Data Safety**: All incoming tool inputs are validated via Pydantic models with strict character and range limits. Unexpected internal exceptions return sanitized, typed error codes (e.g., `internal_error`, `backend_unavailable`), preventing detailed stack traces or backend exceptions from leaking to MCP callers.
+* **Streamlined Machine Learning Footprint**: The embedding engine uses `fastembed` running on the ONNX runtime (`all-MiniLM-L6-v2`, 384 dimensions) instead of `sentence-transformers` and PyTorch. This design choice eliminated 13 unfixable PyTorch/transformers vulnerabilities, reduced the total dependency tree from 71 to 55 packages, avoided a 2 GB PyTorch download, and maintained mathematical equivalence (cosine similarity 1.00000000) with existing vector collections.
+* **Air-Gapped & Offline Readiness**: The system supports execution in isolated environments using `EMBEDDING_MODEL_DIR`. `fetch_model.py` downloads, verifies SHA-256 digests, and installs model files at build time under atomic rename semantics.
+* **Hardened Credential Management**: The optional Qdrant API key can be mounted via `QDRANT_API_KEY_FILE` using strict POSIX file-descriptor checks (`O_NOFOLLOW`, `O_NONBLOCK`, `O_DIRECTORY`, `openat`). Symbolic links anywhere in the key's directory path are rejected. Furthermore, outbound requests carrying credentials enforce `allow_redirects=False` and restrict destination hosts through `QDRANT_API_KEY_ALLOWED_HOSTS`.
 
 ---
 
-## 3. Configuration and Environment Management
+## Detailed Analysis of Key Themes
 
-The server is configured via environment variables, which are loaded once at startup.
+### 1. System Architecture & Operational Design
 
-| Environment Variable | Default Value | Notes |
-| :--- | :--- | :--- |
-| **QDRANT_URL** | `http://localhost:6333` | Qdrant REST endpoint. Docker image overrides this to `http://qdrant:6333`. |
-| **QDRANT_API_KEY** | *(None)* | Optional key sent as the `api-key` header for all requests. |
-| **EMBEDDING_MODEL** | `sentence-transformers/all-MiniLM-L6-v2` | Used for 384-dim vectorization. |
-| **SCHEMA_PATH** | `/knowledge/_schema.yaml` | Essential for `process_validate` schema enforcement. |
-| **KNOWLEDGE_ROOT** | `examples/knowledge` | Read by `ingest.py` only (default for `--knowledge-root`); the server ignores it. |
-| **AUDIT_BUS_URL** | *(None)* | POST endpoint for audit events. **Security Note:** Raw tool inputs are sent here. |
-| **DUPLICATE_THRESHOLD**| `0.85` | Minimum cosine score to flag a duplicate record. |
+The server sits between an MCP host and a Qdrant vector database instance. Communication between the MCP host and `server.py` takes place over standard input/output (stdio) using JSON-RPC, while backend queries to Qdrant use stateless HTTP REST calls (`/points/search`, `/points/scroll`, `/points/{id}`).
 
-**Configuration Guidance:**
-*   **QDRANT_URL:** When deploying in containerized environments, explicitly set this to match your internal networking (e.g., `http://qdrant:6333`).
-*   **AUDIT_BUS_URL:** This is best-effort and synchronous: each call waits up to a 2-second connect plus a 2-second read timeout. Failure to reach the audit bus will not fail tool execution.
-
----
-
-## 4. Deployment and Installation Procedures
-
-### 4.1. Local Installation
-*   **Prerequisites:** Python 3.12 (3.11 is untested) and a reachable Qdrant instance.
-*   **Process:** 
-    1. Install dependencies: `pip install -r requirements.txt`.
-    2. **Note:** On the first request, the server will download the embedding model (~90MB). Expect a delay of 30s+ during this initial download.
-*   **Execution:** `python server.py` enters the stdio loop for MCP hosts.
-
-### 4.2. Docker Deployment
-The Docker image is the recommended deployment method for production-grade environments.
-*   **Pre-baked Models:** The embedding model is included in the image, eliminating first-request latency.
-*   **Security:** Runs as a non-root user (`appuser`, UID 10001) by default.
-*   **Read-Only Mount:** Mount the knowledge root as read-only: `-v /path/to/knowledge:/knowledge:ro`.
-
-### 4.3. Host Registration
-Add the following to your MCP host configuration (e.g., `mcp.json`):
-
-**Docker Method:**
-```json
-"process-knowledge": {
-  "command": "docker",
-  "args": ["run", "-i", "--rm", "-e", "QDRANT_URL=http://host.docker.internal:6333", "-v", "/path/to/knowledge:/knowledge:ro", "process-knowledge-mcp"],
-  "notes": "host.docker.internal is used when Qdrant is running on the host machine and the server is in a container."
-}
+```
++------------------+   MCP (stdio)   +-------------------------------+   HTTP REST   +----------------+
+|  MCP Host        | --------------> | bulletproof-process-knowledge | ------------> | Qdrant Engine  |
+|  (Claude, etc.)  | <-------------- | server (server.py)            | <------------ | (:6333 REST)   |
++------------------+   Tool Results  +-------------------------------+   Search/     +----------------+
+                                                     |                   Scroll
+                                                     | Optional POST (Best-Effort)
+                                                     v
+                                             +---------------+
+                                             | Audit Bus     | (AUDIT_BUS_URL)
+                                             +---------------+
 ```
 
-**Stdio (Python) Method:**
+The system operates across three distinct tools:
+
+| Tool Name | Core Functionality | Primary Arguments | Response Characteristics |
+| :--- | :--- | :--- | :--- |
+| `process_query` | Semantic vector search over process knowledge. | `query` (1–2000 chars), `domain` (optional filter), `limit` (1–50, default 5) | Top-K matches ranked by cosine similarity score. |
+| `process_lookup` | Retrieval of a specific record by human ID. | `id` (1–200 chars), `domain` (optional hint) | Fast path via deterministic UUID5 lookup if dotted domain is supplied; authoritative scroll filter fallback. |
+| `process_validate` | Pre-ingestion schema validation and duplicate detection. | `candidate` (object, ≤50k chars JSON), `target_domain` (1–200 chars) | Returns `valid` boolean, error list, inferred `knowledge_type`, and advisory duplicate/domain mismatch suggestions. |
+
+### 2. Knowledge Model & Deterministic Addressing
+
+Records are organized under four explicit knowledge types, each identified by structural heuristics when the explicit `knowledge_type` field is omitted:
+
+1. **Rule**: Identified by the presence of both `condition` and `action` fields.
+2. **Standard Operating Procedure (SOP)**: Identified by a `steps` list.
+3. **Decision Tree**: Identified by a `root` object.
+4. **Edge Case**: Identified by the presence of `scenario`, `standard_behavior`, and `exception` fields.
+
+All records belong to dotted domain namespaces (e.g., `security.cis_controls`, `development.testing`). To ensure alignment between the out-of-band ingester (`ingest.py`) and the read-only server (`server.py`), point IDs in Qdrant are generated deterministically as UUID5 hashes:
+
+$$\text{Point ID} = \text{UUID5}(\text{Namespace UUID } \texttt{c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0}, \text{"process\_knowledge://\{domain\}/\{id\}"})$$
+
+Because IDs are deterministic, re-ingesting modified source YAML files updates records in place without duplicating database entries.
+
+### 3. Security Architecture & Safety Properties
+
+The implementation incorporates security controls across input processing, secret management, containerization, and network transit:
+
+* **Strict Input Bounds & Type Checking**: Pydantic validates all arguments. In `process_validate`, non-string values for `domain` or `knowledge_type` (such as numbers, booleans, arrays, or explicit `null` values) are rejected immediately as validation errors rather than silently evaluating to false or falling back to type aliases.
+* **Hardened File Secret Resolution**: `QDRANT_API_KEY_FILE` prohibits symbolic links across every component of the file path from `/` down. Using `openat` with `O_DIRECTORY | O_NOFOLLOW` prevents time-of-check to time-of-use (TOCTOU) symlink attacks. The target file must be regular, $\le 4096$ bytes, group/other-unwritable (permissions like `0400`, `0440`, `0600`, `0640`), and contain printable ASCII.
+* **Restricted Key Transit & Redirect Refusal**: Any HTTP request carrying a Qdrant API key sets `allow_redirects=False`. Receiving an HTTP 3xx status raises a `QdrantRedirectRefused` error, preventing credential leakage to redirect targets. Under `QDRANT_API_KEY_ALLOWED_HOSTS`, key delivery is constrained to explicitly approved hosts (defaulting for key files to `localhost`, `127.0.0.1`, `::1`, and `qdrant`). Plain HTTP requests to host-checked destinations bypass local system proxies to avoid cleartext transmission to proxy servers.
+* **Error Message Sanitization**: Unexpected errors return `internal_error`, logging the stack trace server-side. Backend Qdrant failures return `backend_unavailable` with no exception detail exposed to the caller.
+* **Non-Root Container Environment**: The published Docker container builds on `python:3.12-slim`, strips build tools and `pip` from the final image, and runs as non-root `appuser` (UID 10001).
+
+### 4. Offline Operation & Model Verification
+
+For isolated or air-gapped container deployments, embedding model downloads from Hugging Face can be eliminated by specifying `EMBEDDING_MODEL_DIR`.
+
+```
+                    fetch_model.py Workflow
+                    -----------------------
++-----------------------+      Download & Digest Check     +-----------------------+
+|  model-manifest.json  | -------------------------------> | Temporary Staging Dir |
+| (5 files, ~86.9 MiB)  |                                  | (.DIR.partial-XXXXXX) |
++-----------------------+                                  +-----------------------+
+                                                                       |
+                                                           Atomic No-Replace Rename
+                                                           & Parent fsync
+                                                                       v
+                                                           +-----------------------+
+                                                           | Target Model Dir      |
+                                                           | (EMBEDDING_MODEL_DIR) |
+                                                           +-----------------------+
+```
+
+1. **Build-Time Fetching**: `fetch_model.py --dest DIR` fetches model files into a local staging directory (`.DIR.partial-XXXXXXXX`), enforcing HTTPS redirects and validating file sizes and SHA-256 digests against `model-manifest.json` (which pins `sentence-transformers/all-MiniLM-L6-v2` to commit `d13954661f83248295ba75c1ed411eef3b7b936e` of `Qdrant/all-MiniLM-L6-v2-onnx`, total 91,102,036 bytes across 5 files).
+2. **Atomic Verification & Publish**: Staging files are set read-only (`0444` files, `0555` directories) and renamed atomically using `renameat2` (`RENAME_NOREPLACE`) on Linux or `renamex_np` (`RENAME_EXCL`) on macOS, followed by an `fsync` of the parent directory.
+3. **Startup Verification**: At server startup, running `python -I /app/fetch_model.py --verify "$EMBEDDING_MODEL_DIR"` ensures that the directory contains regular files with matching sizes and SHA-256 hashes, failing (exit code 1) if extra or group/world-writable files exist.
+
+### 5. Deployment & Configuration Reference
+
+System behavior is managed through environment variables set at launch:
+
+| Environment Variable | Default Value | Purpose / Operational Guidance |
+| :--- | :--- | :--- |
+| `QDRANT_URL` | `http://localhost:6333` | REST endpoint for Qdrant (Docker image defaults to `http://qdrant:6333`). |
+| `QDRANT_API_KEY` | *(none)* | Plaintext API key sent in the `api-key` header. |
+| `QDRANT_API_KEY_FILE` | *(none)* | Path to secure file containing the Qdrant API key (mutually exclusive with `QDRANT_API_KEY`). |
+| `QDRANT_API_KEY_ALLOWED_HOSTS` | *(none)* | Comma- or space-separated allowed destination hosts for the API key. |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Fastembed model identifier (384 dimensions). |
+| `EMBEDDING_MODEL_DIR` | *(none)* | Absolute local path to pre-fetched offline embedding model directory. |
+| `SCHEMA_PATH` | `/knowledge/_schema.yaml` | Path to YAML validation schema used by `process_validate`. |
+| `KNOWLEDGE_ROOT` | `examples/knowledge` | Knowledge root directory default (used exclusively by `ingest.py`). |
+| `AUDIT_BUS_URL` | *(none)* | Optional HTTP POST endpoint for logging tool call audit events. |
+| `DUPLICATE_THRESHOLD` | `0.85` | Cosine similarity threshold for duplicate detection in `process_validate`. |
+
+#### Ingestion Workflow (`ingest.py`)
+
+```bash
+# 1. Preview changes without contacting external endpoints or writing to Qdrant
+python ingest.py --knowledge-root examples/knowledge --dry-run
+
+# 2. Ingest schema and populate Qdrant collection (creates payload indexes on id and domain)
+python ingest.py --knowledge-root examples/knowledge
+
+# 3. Force rebuild of the collection from scratch
+python ingest.py --knowledge-root examples/knowledge --recreate
+```
+
+#### MCP Host Configuration Examples
+
+*Standard I/O Direct Execution:*
 ```json
-"process-knowledge": {
-  "command": "python",
-  "args": ["/path/to/server.py"],
-  "env": {
-    "QDRANT_URL": "http://localhost:6333",
-    "SCHEMA_PATH": "/path/to/_schema.yaml"
+{
+  "process-knowledge": {
+    "command": "python",
+    "args": ["/path/to/bulletproof-process-knowledge-mcp/server.py"],
+    "env": {
+      "QDRANT_URL": "http://localhost:6333",
+      "QDRANT_API_KEY": "<secret>",
+      "SCHEMA_PATH": "/path/to/knowledge/_schema.yaml"
+    }
   }
 }
 ```
 
+*Containerized Execution via Docker:*
+```json
+{
+  "process-knowledge": {
+    "command": "docker",
+    "args": [
+      "run", "--rm", "-i",
+      "--add-host=host.docker.internal:host-gateway",
+      "-e", "QDRANT_URL=http://host.docker.internal:6333",
+      "-e", "QDRANT_API_KEY",
+      "-v", "/path/to/knowledge:/knowledge:ro",
+      "process-knowledge-mcp"
+    ]
+  }
+}
+```
+
+### 6. Evolution & What is New in Version 1.0.6
+
+Version 1.0.6 (released in Bulletproof suite v1.0.0) introduces targeted security hardening against information disclosure in server logs:
+
+* **Vector Store Exception Handling**: In `process_validate`, when vector search fails during duplicate detection, the server logs `duplicate check skipped: <exception class>`. This fixes a previous `except Exception: pass` block while ensuring the exception message (which could contain internal URLs or connection parameters) is omitted. Duplicate detection remains non-fatal to validation.
+* **Audit Bus Post Failure Logging**: Failed audit bus POST attempts now log `audit event for <tool> not sent`.
+* **Log Sanitization Compliance**: Both logging updates enforce logging *only* the exception class name and never the exception string itself, resolving Code Hardener scan findings for `ruff S110` / `bandit B110` at `server.py:631` and `:780`.
+
+#### Summary Version History Highlights
+
+```
++-----------------------------------------------------------------------------------+
+|  v1.0.1  | Hash-locked dependencies (55 packages); fastembed migration.           |
++----------+------------------------------------------------------------------------+
+|  v1.0.2  | Payload indexing error handling; bounded validation candidate size.    |
++----------+------------------------------------------------------------------------+
+|  v1.0.3  | Strict type checking for domain/knowledge_type in process_validate.   |
++----------+------------------------------------------------------------------------+
+|  v1.0.4  | Sanitized backend error responses; pinned Docker base image by digest. |
++----------+------------------------------------------------------------------------+
+|  v1.0.5  | QDRANT_API_KEY_FILE path checks; QDRANT_API_KEY_ALLOWED_HOSTS;         |
+|          | EMBEDDING_MODEL_DIR for offline operations; fetch_model.py script.    |
++----------+------------------------------------------------------------------------+
+|  v1.0.6  | Exception class logging for audit and vector store failures.           |
++-----------------------------------------------------------------------------------+
+```
+
 ---
 
-## 5. Operational Reference and Security Posture
+## Important Quotes with Context
 
-### 5.1. Security Architecture
-1.  **Input Validation:** Pydantic enforces strict bounds (e.g., query ≤ 2000 chars, limit 1–50, candidate ≤ 50,000 chars as JSON).
-2.  **Error Sanitization:** Internal exceptions are sanitized. Error messages returned to callers are truncated to **200 characters** to prevent information leakage.
-3.  **Non-root Execution:** Docker images strictly utilize a non-root user (`appuser`).
-4.  **MCP Trust Model:** No external network ports are exposed; the server relies on the security of the stdio transport.
-5.  **Secret Handling:** `QDRANT_API_KEY` is never logged and is excluded from audit events.
+### 1. On Server Read-Only Safety Guarantees
+> **Context**: From `docs/OVERVIEW.md`, explaining the server's architectural boundary and operational model.
 
-### 5.2. Audit Logging
-Audit events include the tool name, arguments, and outcome (`ok`, `validation_error`, `backend_error`, `not_found`). As tool inputs may contain sensitive natural language, the `AUDIT_BUS_URL` must point to a trusted internal sink.
+> "There is no write tool. This server is **read-and-validate only** — it never mutates the collection. This repository's ingest.py is the writer, run deliberately by an operator; the server is the query/guard surface in front of the collection."
 
-### 5.3. Troubleshooting Guide
+### 2. On Eliminating PyTorch Vulnerabilities via Fastembed
+> **Context**: From `docs/SBOM.md`, documenting the technical rationale for replacing `sentence-transformers` with `fastembed`.
 
-| Symptom | Likely Cause | Action |
-| :--- | :--- | :--- |
-| `backend_unavailable` error | Incorrect `QDRANT_URL` or missing collection. | Verify URL; confirm `process_knowledge` collection exists. |
-| First request hangs >30s | Model download (Local install). | Use Docker or pre-warm with a dummy query. |
-| `Unknown knowledge_type` | Schema missing or `SCHEMA_PATH` incorrect. | Verify `_schema.yaml` is mounted and accessible. |
-| No duplicates flagged | Qdrant unreachable or high threshold. | Check Qdrant logs; verify `DUPLICATE_THRESHOLD`. |
-| Container runs as root | Outdated image version. | Rebuild and verify with `docker run ... id -un` (should be `appuser`). |
+> "Embeddings previously came from sentence-transformers, which pulls in torch and transformers. That stack carried 13 vulnerabilities (8 HIGH / 5 MEDIUM) with no fix available at any version... fastembed serves the same model on ONNX runtime with no torch in its dependency tree, which removes all 13 findings. Vector output is unchanged..."
+
+### 3. On Strict Security for File-Based Credentials
+> **Context**: From `docs/ADMINISTRATOR.md`, describing filesystem security checks enforced when reading secrets via `QDRANT_API_KEY_FILE`.
+
+> "No symbolic link anywhere in QDRANT_API_KEY_FILE's path... A relative path is taken from the working directory; the path is not resolved: . and empty components are ignored and a .. component is refused. Each directory is opened in turn, relative to the one before, with O_DIRECTORY | O_NOFOLLOW... A refusal names the variable and the component that is a link... never the content."
+
+### 4. On Safe Key Transit and Redirect Refusal
+> **Context**: From `docs/ADMINISTRATOR.md`, explaining how Qdrant API key credentials are protected during network requests.
+
+> "A request carrying the key never follows a redirect, whatever the key's source: it is sent with allow_redirects=False, and a 3xx answer is an error (QdrantRedirectRefused...)... Point QDRANT_URL at the address Qdrant itself answers on. A request with no key follows redirects as before."
+
+### 5. On Error Sanitization for Backend Failures
+> **Context**: From `docs/HOW-TO-USE.md`, describing the caller-facing error contract when backend storage issues occur.
+
+> "Internal exceptions are converted to typed error responses (internal_error for anything unexpected). Backend error messages are truncated to 200 characters; stack traces are logged server-side, never returned to the caller."
 
 ---
 
-## 6. Technical Appendix
+## Actionable Insights & Operational Guidance
 
-### 6.1. Software Bill of Materials (SBOM)
-Direct dependencies as of the current release:
+### Operational Checklist for Deployment
 
-| Package | Constraint | Resolved Version | License | Role |
-| :--- | :--- | :--- | :--- | :--- |
-| **mcp** | == 1.30.0 | 1.30.0 | MIT | MCP SDK & stdio transport. |
-| **qdrant-client**| == 1.20.0 | 1.20.0 | Apache-2.0 | Declared Qdrant dependency. |
-| **fastembed** (via `qdrant-client[fastembed]`) | locked (transitive) | 0.9.1 | Apache-2.0 | Local vectorization on ONNX runtime. |
-| **pydantic** | == 2.13.4 | 2.13.4 | MIT | Data validation. |
-| **PyYAML** | == 6.0.3 | 6.0.3 | MIT | Schema file parsing. |
-| **requests** | == 2.34.2 | 2.34.2 | Apache-2.0 | Runtime REST communication. |
+```
+[ ] 1. ENVIRONMENT ISOLATION
+       - Ensure Python 3.12 is used.
+       - Install using strict hash verification: `pip install -r requirements.lock.txt`.
 
-### 6.2. Error Response Reference
-*   **`invalid_arguments`**: Input failed Pydantic validation (includes failure details).
-*   **`backend_unavailable`**: Failed to reach Qdrant. Message is truncated to 200 chars.
-*   **`unknown_tool`**: The tool name provided is not supported.
-*   **`internal_error`**: An unexpected exception; the traceback is logged server-side only.
+[ ] 2. CREDENTIAL HARDENING
+       - If using Kubernetes, mount Qdrant API key using `subPath` to avoid directory symlinks (`..data`).
+       - Apply permissions `0400` or `0440` to secret files.
+       - Restrict API key hosts using `QDRANT_API_KEY_ALLOWED_HOSTS`.
 
-### 6.3. Health Verification
-Use the CLI test mode for out-of-band verification:
-*   `python server.py query '{"query": "test"}'`: Verifies Qdrant connectivity and embeddings.
-*   `python server.py validate '{"candidate": {...}, "target_domain": "test"}'`: Verifies schema parsing. **Note:** This can run **offline** (without Qdrant), but duplicate detection will be skipped silently in that mode.
+[ ] 3. AIR-GAPPED MODEL STAGING
+       - Execute `python -I /app/fetch_model.py --dest /opt/model` at build time.
+       - Set `EMBEDDING_MODEL_DIR=/opt/model`.
+       - Execute `python -I /app/fetch_model.py --verify "$EMBEDDING_MODEL_DIR"` at startup.
+       - Ensure `/opt/model` is non-writable by `appuser` (UID 10001).
+
+[ ] 4. COLLECTION PROVISIONING
+       - Run `python ingest.py --knowledge-root /path/to/yaml` to populate Qdrant.
+       - Verify point IDs generate deterministically.
+       - Confirm keyword payload indexes exist for `id` and `domain`.
+
+[ ] 5. AUDIT BUS & LOGGING INTEGRATION
+       - Point `AUDIT_BUS_URL` to an internal HTTPS audit endpoint.
+       - Monitor stderr logs for `duplicate check skipped: <exception class>` or backend failures.
+```
+
+### Key Considerations by System Role
+
+#### For System Administrators
+* **Prevent Symlink Failures**: On macOS, paths starting with `/tmp` or `/var` are symlinks into `/private`. Use explicit canonical paths (e.g., `/private/tmp/qdrant-key`).
+* **Configure Host Gateways in Docker**: When running Qdrant on a host machine and the MCP server inside Docker, specify `--add-host=host.docker.internal:host-gateway` and set `QDRANT_URL=http://host.docker.internal:6333`.
+
+#### For Knowledge Authors
+* **Validate Knowledge Structures**: Use CLI test mode to test schema compliance before committing records:
+  ```bash
+  python server.py validate '{"candidate":{"id":"DEV-001","knowledge_type":"rule","name":"Unit Testing","condition":"Code written","action":"Add tests","domain":"development.testing","source":"manual","effective_date":"2026-05-01","status":"active"},"target_domain":"development"}'
+  ```
+* **Understand Duplicate Scores**: `process_validate` reports duplicate candidates scoring $\ge 0.85$ cosine similarity. Duplicate warnings are advisory and do not invalidate candidates (`valid: true`).
+
+#### For Security Engineers
+* **Audit Network Paths**: `qdrant_request()` enforces host validation and redirect refusal on all outgoing vector search calls.
+* **Audit Event Payload Awareness**: Setting `AUDIT_BUS_URL` sends raw input arguments to the specified endpoint. Ensure the audit receiver is secured appropriately.

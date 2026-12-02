@@ -68,7 +68,8 @@ EMBED_FIELDS = ("name", "condition", "action", "scenario", "standard_behavior")
 #
 # An identical copy of the block in server.py (the Docker image ships
 # server.py alone, so it is copied, not imported); the offline tests assert
-# the two copies have the same source.
+# the two copies have the same source. server.py's secret_setting() is not
+# copied: ingest reads its key with read_secret() directly (QDRANT_API_KEY).
 # ---------------------------------------------------------------------------
 class ConfigError(RuntimeError):
     """Configuration that cannot work. The message names the setting at fault
@@ -331,15 +332,6 @@ def read_secret(name: str) -> str | None:
     return value
 
 
-def secret_setting(name: str) -> tuple[str | None, ConfigError | None]:
-    """read_secret() for a setting read at import: the error is returned, not
-    raised, so a bad file fails the start-up check instead of the import."""
-    try:
-        return read_secret(name), None
-    except ConfigError as exc:
-        return None, exc
-
-
 # Where the Qdrant key may be sent. QDRANT_API_KEY_ALLOWED_HOSTS (comma- or
 # whitespace-separated host names or IP literals, compared case-insensitively
 # and exactly; "[::1]" equals "::1") lists the only hosts a request carrying
@@ -452,8 +444,16 @@ def qdrant_request(method: str, url: str, headers: dict, allowed: tuple[str, ...
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333").rstrip("/")
 # From QDRANT_API_KEY, or the file QDRANT_API_KEY_FILE names. A bad file is
 # held as QDRANT_API_KEY_ERROR: main() returns 2 on it and headers() refuses
-# to build a request without the key.
-QDRANT_API_KEY, QDRANT_API_KEY_ERROR = secret_setting("QDRANT_API_KEY")
+# to build a request without the key. The error is only ever the ConfigError
+# read_secret() raised, whose message names the setting and never holds the
+# value, so main() can print it; the key is kept apart from it, never packed
+# into one value with it.
+QDRANT_API_KEY_ERROR: ConfigError | None = None
+try:
+    QDRANT_API_KEY: str | None = read_secret("QDRANT_API_KEY")
+except ConfigError as _exc:
+    QDRANT_API_KEY = None
+    QDRANT_API_KEY_ERROR = _exc
 # The hosts the key may go to, or None when it is not host-checked (a key from
 # QDRANT_API_KEY with QDRANT_API_KEY_ALLOWED_HOSTS unset).
 QDRANT_API_KEY_HOSTS = qdrant_key_hosts("QDRANT_API_KEY")

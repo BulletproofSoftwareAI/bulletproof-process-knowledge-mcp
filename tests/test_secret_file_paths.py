@@ -212,7 +212,7 @@ class TestOpensAndPlatform:
         os.close(fd)
         monkeypatch.setenv(VAR, os.path.join(real, "link", "k"))
         module = _load(filename)
-        error = module.Config.QDRANT_API_KEY_ERROR if filename == "server.py" else module.QDRANT_API_KEY_ERROR
+        error = module.Config.QDRANT_CONFIG_ERROR if filename == "server.py" else module.QDRANT_CONFIG_ERROR
         assert error is not None
         assert os.path.join(real, "link") + " is a symbolic link" in str(error)
         assert VALUE not in str(error)

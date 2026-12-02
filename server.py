@@ -472,9 +472,9 @@ class Config:
     # not produce "//collections/..." request paths.
     QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333").rstrip("/")
     # From QDRANT_API_KEY, or the file QDRANT_API_KEY_FILE names. A bad file is
-    # held as QDRANT_API_KEY_ERROR: startup_check() exits on it and
+    # held as QDRANT_CONFIG_ERROR: startup_check() exits on it and
     # _q_headers() refuses to build a request without the key.
-    QDRANT_API_KEY, QDRANT_API_KEY_ERROR = secret_setting("QDRANT_API_KEY")
+    QDRANT_API_KEY, QDRANT_CONFIG_ERROR = secret_setting("QDRANT_API_KEY")
     # The hosts the key may go to, or None when it is not host-checked (a key
     # from QDRANT_API_KEY with QDRANT_API_KEY_ALLOWED_HOSTS unset).
     QDRANT_API_KEY_HOSTS = qdrant_key_hosts("QDRANT_API_KEY")
@@ -518,9 +518,9 @@ def embed(text: str) -> list[float]:
 # Qdrant helpers
 # ---------------------------------------------------------------------------
 def _q_headers() -> dict:
-    if Config.QDRANT_API_KEY_ERROR is not None:
+    if Config.QDRANT_CONFIG_ERROR is not None:
         # Never send a Qdrant request without the key the operator configured.
-        raise ConfigError(str(Config.QDRANT_API_KEY_ERROR))
+        raise ConfigError(str(Config.QDRANT_CONFIG_ERROR))
     h = {"Content-Type": "application/json"}
     if Config.QDRANT_API_KEY:
         h["api-key"] = Config.QDRANT_API_KEY
@@ -926,8 +926,8 @@ def startup_check() -> None:
     incomplete or unloadable directory stops the process before it serves. A
     host-checked key with a QDRANT_URL it may not go to stops it too.
     """
-    if Config.QDRANT_API_KEY_ERROR is not None:
-        raise ConfigError(str(Config.QDRANT_API_KEY_ERROR))
+    if Config.QDRANT_CONFIG_ERROR is not None:
+        raise ConfigError(str(Config.QDRANT_CONFIG_ERROR))
     if Config.QDRANT_API_KEY and Config.QDRANT_API_KEY_HOSTS is not None:
         check_qdrant_url(Config.QDRANT_URL, Config.QDRANT_API_KEY_HOSTS)
     if Config.EMBEDDING_MODEL_DIR:

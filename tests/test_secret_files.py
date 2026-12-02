@@ -335,7 +335,7 @@ class TestBadSecretStopsTheProcess:
         monkeypatch.setenv("QDRANT_API_KEY_FILE", str(path))
         ingest = _load("ingest.py")
         assert ingest.QDRANT_API_KEY is None
-        assert isinstance(ingest.QDRANT_API_KEY_ERROR, ingest.ConfigError)
+        assert isinstance(ingest.QDRANT_CONFIG_ERROR, ingest.ConfigError)
         argv = ["--knowledge-root", str(REPO_ROOT / "examples" / "knowledge"), "--dry-run"]
         assert ingest.main(argv) == 2
         err = capsys.readouterr().err
@@ -347,7 +347,7 @@ class TestBadSecretStopsTheProcess:
         monkeypatch.setenv("QDRANT_API_KEY_FILE", str(_secret_file(tmp_path / "k", secret)))
         ingest = _load("ingest.py")
         assert ingest.QDRANT_API_KEY == secret
-        assert ingest.QDRANT_API_KEY_ERROR is None
+        assert ingest.QDRANT_CONFIG_ERROR is None
 
     def test_ingest_headers_raise(self, bad_file):
         ingest = _load("ingest.py")

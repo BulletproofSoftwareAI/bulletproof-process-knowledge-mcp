@@ -443,17 +443,17 @@ def qdrant_request(method: str, url: str, headers: dict, allowed: tuple[str, ...
 
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333").rstrip("/")
 # From QDRANT_API_KEY, or the file QDRANT_API_KEY_FILE names. A bad file is
-# held as QDRANT_API_KEY_ERROR: main() returns 2 on it and headers() refuses
+# held as QDRANT_CONFIG_ERROR: main() returns 2 on it and headers() refuses
 # to build a request without the key. The error is only ever the ConfigError
 # read_secret() raised, whose message names the setting and never holds the
 # value, so main() can print it; the key is kept apart from it, never packed
 # into one value with it.
-QDRANT_API_KEY_ERROR: ConfigError | None = None
+QDRANT_CONFIG_ERROR: ConfigError | None = None
 try:
     QDRANT_API_KEY: str | None = read_secret("QDRANT_API_KEY")
 except ConfigError as _exc:
     QDRANT_API_KEY = None
-    QDRANT_API_KEY_ERROR = _exc
+    QDRANT_CONFIG_ERROR = _exc
 # The hosts the key may go to, or None when it is not host-checked (a key from
 # QDRANT_API_KEY with QDRANT_API_KEY_ALLOWED_HOSTS unset).
 QDRANT_API_KEY_HOSTS = qdrant_key_hosts("QDRANT_API_KEY")
@@ -467,9 +467,9 @@ _embedder = None
 
 
 def headers() -> dict[str, str]:
-    if QDRANT_API_KEY_ERROR is not None:
+    if QDRANT_CONFIG_ERROR is not None:
         # Never send a Qdrant request without the key the operator configured.
-        raise ConfigError(str(QDRANT_API_KEY_ERROR))
+        raise ConfigError(str(QDRANT_CONFIG_ERROR))
     h = {"Content-Type": "application/json"}
     if QDRANT_API_KEY:
         h["api-key"] = QDRANT_API_KEY
@@ -660,8 +660,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if QDRANT_API_KEY_ERROR is not None:
-        print(f"configuration error: {QDRANT_API_KEY_ERROR}", file=sys.stderr)
+    if QDRANT_CONFIG_ERROR is not None:
+        print(f"configuration error: {QDRANT_CONFIG_ERROR}", file=sys.stderr)
         return 2
     if QDRANT_API_KEY and QDRANT_API_KEY_HOSTS is not None:
         # A host-checked key with a QDRANT_URL it may not go to: stop before

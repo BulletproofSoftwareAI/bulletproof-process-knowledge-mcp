@@ -386,6 +386,15 @@ class TestFetch:
         for p in dest.iterdir():
             assert stat.S_IMODE(os.lstat(p).st_mode) == 0o444
 
+    def test_published_modes_are_read_only_and_no_wider_than_documented(self, fm):
+        # Others may read (the service user is not the owner) but no one may write.
+        assert fm.PUBLISHED_FILE_MODE == 0o444
+        assert fm.PUBLISHED_DIR_MODE == 0o555
+        assert fm.MANIFEST_FILE_MODE == 0o644
+        for mode in (fm.PUBLISHED_FILE_MODE, fm.PUBLISHED_DIR_MODE):
+            assert mode & 0o222 == 0
+        assert fm.MANIFEST_FILE_MODE & 0o022 == 0
+
     def test_wrong_content_is_refused_and_nothing_is_left(self, fm, manifest_path, tmp_path):
         files = dict(FILES)
         data = bytearray(files["model.onnx"])
@@ -554,6 +563,19 @@ class TestGenerateManifest:
         manifest = fm.load_manifest(out)
         assert manifest == _manifest_for(FILES)  # README.md and vocab.txt left out
         assert fm.verify_dir(model_dir, manifest) == []
+
+    @pytest.mark.parametrize("umask", [0o000, 0o077])
+    def test_the_manifest_is_written_0644_whatever_the_umask(self, fm, tmp_path, umask):
+        routes = _file_routes()
+        routes[TREE_URL] = _tree(FILES)
+        out = tmp_path / "generated.json"
+        old = os.umask(umask)
+        try:
+            fm.generate_manifest("sentence-transformers/all-MiniLM-L6-v2", REVISION, out,
+                                 session=FakeSession(routes))
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE(os.lstat(out).st_mode) == 0o644
 
     def test_an_lfs_digest_mismatch_is_refused(self, fm, tmp_path):
         routes = _file_routes()

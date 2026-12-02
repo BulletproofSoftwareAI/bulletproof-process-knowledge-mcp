@@ -317,6 +317,38 @@ class TestBadSecretStopsTheProcess:
         assert "QDRANT_API_KEY_FILE" in err
         assert secret not in err
 
+    @pytest.mark.parametrize(
+        "content, mode, expected",
+        [
+            (lambda s: s, 0o644, "other users"),
+            (lambda s: " " + s, 0o600, "spaces"),
+            (lambda s: s + "\x07", 0o600, "printable"),
+            (lambda s: s + "\n" + s, 0o600, "printable"),
+        ],
+    )
+    def test_ingest_prints_the_error_but_never_the_key(
+        self, tmp_path, monkeypatch, capsys, secret, content, mode, expected
+    ):
+        # The printed configuration error comes from the exception alone: the
+        # key read from the file, whatever is wrong with it, is never printed.
+        path = _secret_file(tmp_path / "k", content(secret), mode)
+        monkeypatch.setenv("QDRANT_API_KEY_FILE", str(path))
+        ingest = _load("ingest.py")
+        assert ingest.QDRANT_API_KEY is None
+        assert isinstance(ingest.QDRANT_CONFIG_ERROR, ingest.ConfigError)
+        argv = ["--knowledge-root", str(REPO_ROOT / "examples" / "knowledge"), "--dry-run"]
+        assert ingest.main(argv) == 2
+        err = capsys.readouterr().err
+        assert err.startswith("configuration error: QDRANT_API_KEY_FILE: ")
+        assert expected in err
+        assert secret not in err
+
+    def test_ingest_good_key_has_no_error(self, tmp_path, monkeypatch, secret):
+        monkeypatch.setenv("QDRANT_API_KEY_FILE", str(_secret_file(tmp_path / "k", secret)))
+        ingest = _load("ingest.py")
+        assert ingest.QDRANT_API_KEY == secret
+        assert ingest.QDRANT_CONFIG_ERROR is None
+
     def test_ingest_headers_raise(self, bad_file):
         ingest = _load("ingest.py")
         with pytest.raises(ingest.ConfigError):
@@ -326,7 +358,7 @@ class TestBadSecretStopsTheProcess:
 class TestSharedCodeIsIdentical:
     @pytest.mark.parametrize(
         "name",
-        ["read_secret", "secret_setting", "_secret_path_components", "_open_secret_no_follow",
+        ["read_secret", "_secret_path_components", "_open_secret_no_follow",
          "_is_symlink_at"],
     )
     def test_same_source_in_server_and_ingest(self, name):

@@ -84,6 +84,17 @@ _TIMEOUT = (10, 60)
 MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
+# Modes of what --dest publishes and --generate-manifest writes. Both are
+# public data (a published model and the digests of its files), and they are
+# read by a different user from the one that wrote them: the model directory
+# is filled at image build time by its owner and read at run time by the
+# unprivileged service user, which must not own it (docs/ADMINISTRATOR.md).
+# Read access for others is therefore required. No one may write the model,
+# so it cannot change after --verify; only the owner may write the manifest.
+PUBLISHED_FILE_MODE = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH  # 0o444
+PUBLISHED_DIR_MODE = PUBLISHED_FILE_MODE | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH  # 0o555
+MANIFEST_FILE_MODE = PUBLISHED_FILE_MODE | stat.S_IWUSR  # 0o644
+
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 _REVISION = re.compile(r"[0-9a-f]{40}")
@@ -514,8 +525,8 @@ def fetch(manifest: dict, dest: Path | str, session=None) -> bool:
             if problems:
                 raise FetchError("; ".join(problems))
             for entry in manifest["files"]:
-                os.chmod(staging / entry["name"], 0o444)
-            os.chmod(staging, 0o555)
+                os.chmod(staging / entry["name"], PUBLISHED_FILE_MODE)
+            os.chmod(staging, PUBLISHED_DIR_MODE)
             _publish(staging, dest)
         except BaseException:
             _remove_tree(staging)
@@ -623,7 +634,7 @@ def _generate_locked(description: dict, repo: str, revision: str, out: Path, ses
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(manifest, indent=2) + "\n")
-        os.chmod(tmp_path, 0o644)
+        os.chmod(tmp_path, MANIFEST_FILE_MODE)
         os.replace(tmp_path, out)
     except BaseException:
         if os.path.exists(tmp_path):

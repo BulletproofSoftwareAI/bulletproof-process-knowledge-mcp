@@ -5,6 +5,30 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## 1.0.8 — 2026-12-11
+
+No dependency, pin or tool behaviour changed.
+
+### Changed
+- `compose.yaml` runs the published release image, pinned by digest, for `ingest` and
+  `server` instead of building it from the Dockerfile, so the README's compose commands no
+  longer pass `--build`.
+- Releases are built, scanned (trivy; a fixable HIGH or CRITICAL fails), signed with cosign
+  (keyless), given an SPDX SBOM attestation and published to GHCR by
+  `.github/workflows/release.yml`, which calls the organisation's shared `tool-release`
+  workflow. A pull request that changes the image's inputs runs it as a dry run.
+
+### Fixed
+- `ingest.py` reads the Qdrant key with `read_secret()` and, when the key file is bad,
+  prints only the `ConfigError` raised (which names the setting, never the value). The held
+  error is renamed `QDRANT_CONFIG_ERROR` in `ingest.py` and `server.py`. (CodeQL
+  clear-text-logging alert.)
+- `fetch_model.py` names the modes it writes as stat-flag constants: 0444 for the model
+  files and 0555 for the directory `--dest` publishes, 0644 for the manifest
+  `--generate-manifest` writes. Tests pin them, including under umask 000 and 077.
+  (CodeQL file-permission alert.)
+- The docs match the 1.0.7 code.
+
 ## 1.0.7 — 2026-11-28
 
 ### Added

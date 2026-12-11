@@ -7,16 +7,20 @@ All notable changes to this project are documented here. The project follows
 
 ## 1.0.8 — 2026-12-11
 
-No dependency, pin or tool behaviour changed.
+No runtime dependency and no tool behaviour changed.
 
 ### Changed
-- `compose.yaml` runs the published release image, pinned by digest, for `ingest` and
-  `server` instead of building it from the Dockerfile, so the README's compose commands no
-  longer pass `--build`.
-- Releases are built, scanned (trivy; a fixable HIGH or CRITICAL fails), signed with cosign
-  (keyless), given an SPDX SBOM attestation and published to GHCR by
-  `.github/workflows/release.yml`, which calls the organisation's shared `tool-release`
-  workflow. A pull request that changes the image's inputs runs it as a dry run.
+- `compose.yaml` pulls the published release image, pinned by digest, for `ingest` and
+  `server` instead of building it from the Dockerfile; the README's compose comment says
+  so. The pin in this release is the 1.0.7 image (the 1.0.8 digest exists only once this
+  release is published); a later change on `main` moves it to 1.0.8.
+- Releases are scanned for secrets (gitleaks), built, scanned (trivy; a fixable HIGH or
+  CRITICAL fails), signed with cosign (keyless), given an SPDX SBOM attestation and
+  published to GHCR by `.github/workflows/release.yml`, which calls the organisation's
+  shared `tool-release` workflow (pinned by commit). A pull request that changes the
+  image's inputs runs it as a dry run.
+- CI: the CodeQL Action moves from v3 to v4.39.3 (pinned by commit).
+- The NotebookLM media set (`media/`, `docs/media/infographic.png`) is regenerated.
 
 ### Fixed
 - `ingest.py` reads the Qdrant key with `read_secret()` and, when the key file is bad,

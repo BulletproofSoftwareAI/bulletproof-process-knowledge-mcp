@@ -59,7 +59,7 @@ except Exception:
 
 
 # Single version source (semver); reported to MCP clients as serverInfo.version.
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 
 COLLECTION = "process_knowledge"
 NAMESPACE = uuid.UUID("c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0")

@@ -1,0 +1,63 @@
+name: release
+# Builds, scans, signs and publishes this tool's container image through the organisation's
+# shared tool-release workflow (BulletproofSoftwareAI/.github, README "Reusable workflow:
+# tool-release"):
+#   release published  -> gitleaks, build, trivy (a fixable HIGH or CRITICAL fails), push
+#                         ghcr.io/<owner>/bulletproof-process-knowledge-mcp:<version>,
+#                         cosign keyless signature, SPDX SBOM attestation, SBOM and checksums
+#                         attached to the release;
+#   workflow_dispatch  -> the same for an existing tag, or a dry run (the default);
+#   pull_request       -> a dry run whenever the image's inputs change, so the build and the
+#                         scan are proven before a release needs them.
+# A dry run builds and scans every platform and pushes, signs and uploads nothing.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re)publish, e.g. v1.2.3; may stay empty for a dry run"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Build and scan only: no push, signature or release upload"
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .trivyignore
+      - .gitleaks.toml
+      - .gitleaksignore
+      - Dockerfile
+      - requirements.lock.txt
+      - model-manifest.json
+      - fetch_model.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    # A called workflow's jobs may not ask for more than the caller grants, and GitHub checks
+    # that before any job starts, so these are granted even for a dry run, which uses none.
+    permissions:
+      contents: write   # attach the SBOM and checksums to the release
+      packages: write   # push to GHCR
+      id-token: write   # keyless cosign signature
+    uses: BulletproofSoftwareAI/.github/.github/workflows/tool-release.yml@be901a5b7bd06d8709684ee7a01068639f49599d # main
+    with:
+      image: bulletproof-process-knowledge-mcp
+      dockerfile: Dockerfile
+      context: .
+      platforms: linux/amd64,linux/arm64
+      tag: ${{ github.event.release.tag_name || inputs.tag || '' }}
+      # Only a published release, or a dispatch that turns dry_run off, pushes and signs.
+      dry_run: ${{ github.event_name != 'release' && (github.event_name != 'workflow_dispatch' || inputs.dry_run) }}

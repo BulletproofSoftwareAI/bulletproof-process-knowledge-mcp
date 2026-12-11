@@ -5,6 +5,15 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## Unreleased
+
+### Changed
+- `compose.yaml` runs the 1.0.8 release image,
+  `ghcr.io/bulletproofsoftwareai/bulletproof-process-knowledge-mcp:1.0.8`, pinned by
+  digest. Releases are now published under the organisation's GHCR namespace
+  (`bulletproofsoftwareai`) by the shared `tool-release` workflow; the 1.0.7 pin named
+  `bulletproofsoftware-ai`.
+
 ## 1.0.8 — 2026-12-11
 
 No runtime dependency and no tool behaviour changed.

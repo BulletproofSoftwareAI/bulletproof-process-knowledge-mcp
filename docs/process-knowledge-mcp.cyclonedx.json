@@ -559,7 +559,7 @@
       ]
     },
     {
-      "bom-ref": "filelock==4.2.1",
+      "bom-ref": "filelock==4.3.0",
       "description": "A platform independent file lock.",
       "externalReferences": [
         {
@@ -592,19 +592,19 @@
         }
       ],
       "name": "filelock",
-      "purl": "pkg:pypi/filelock@4.2.1",
+      "purl": "pkg:pypi/filelock@4.3.0",
       "type": "library",
-      "version": "4.2.1",
+      "version": "4.3.0",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "7be2662e9e826b9bba28afc0f843a123280d799a2ea44bb5d35ccec67905ae44"
+          "content": "f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979"
         }
       ],
       "properties": [
         {
           "name": "bulletproof:hash-source",
-          "value": "pypi:filelock-4.2.1-py3-none-any.whl"
+          "value": "pypi:filelock-4.3.0-py3-none-any.whl"
         }
       ]
     },
@@ -2757,7 +2757,7 @@
       "ref": "fastembed==0.9.1"
     },
     {
-      "ref": "filelock==4.2.1"
+      "ref": "filelock==4.3.0"
     },
     {
       "ref": "flatbuffers==25.12.19"
@@ -2820,7 +2820,7 @@
       "dependsOn": [
         "PyYAML==6.0.3",
         "click==8.4.2",
-        "filelock==4.2.1",
+        "filelock==4.3.0",
         "fsspec==2026.6.0",
         "hf-xet==1.5.2",
         "httpx==0.28.1",
@@ -3064,7 +3064,7 @@
       ],
       "name": "bulletproof-process-knowledge-mcp",
       "type": "application",
-      "version": "1.0.8"
+      "version": "1.0.9"
     },
     "properties": [
       {

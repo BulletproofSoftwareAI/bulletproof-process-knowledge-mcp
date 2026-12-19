@@ -5,14 +5,21 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
-## Unreleased
+## 1.0.9 — 2026-12-19
+
+One runtime dependency changed; no tool behaviour changed.
 
 ### Changed
+- `filelock` 4.2.1 → 4.3.0 in `requirements.lock.txt` (hash-locked; published on PyPI
+  2026-11-22, past the 14-day cooldown). `docs/process-knowledge-mcp.cyclonedx.json` lists
+  4.3.0 with its wheel's sha256.
 - `compose.yaml` runs the 1.0.8 release image,
   `ghcr.io/bulletproofsoftwareai/bulletproof-process-knowledge-mcp:1.0.8`, pinned by
   digest. Releases are now published under the organisation's GHCR namespace
   (`bulletproofsoftwareai`) by the shared `tool-release` workflow; the 1.0.7 pin named
   `bulletproofsoftware-ai`.
+- The README infographic is regenerated; CI skips builds and tests for pull requests that
+  change only docs or media.
 
 ## 1.0.8 — 2026-12-11
 

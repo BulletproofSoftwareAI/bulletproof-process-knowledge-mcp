@@ -27,7 +27,7 @@ services:
 
   server:
     # The published release image, pinned by digest (built from this repo's release tag).
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-process-knowledge-mcp:1.0.8@sha256:4f6bd3a4ef152f51f8ba6765df5391bd369dc754b0cf13188560e756a6af26fd
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-process-knowledge-mcp:1.0.9@sha256:774065acf8a6a5c5b96fd79377c30f6bcaceb5b53f6962804cc473d8c50c9db5
     profiles: ["tools"]
     stdin_open: true
     environment:
@@ -41,7 +41,7 @@ services:
 
   ingest:
     # The published release image, pinned by digest (built from this repo's release tag).
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-process-knowledge-mcp:1.0.8@sha256:4f6bd3a4ef152f51f8ba6765df5391bd369dc754b0cf13188560e756a6af26fd
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-process-knowledge-mcp:1.0.9@sha256:774065acf8a6a5c5b96fd79377c30f6bcaceb5b53f6962804cc473d8c50c9db5
     profiles: ["tools"]
     # The image ships server.py only; the ingester is mounted from this checkout.
     command: ["python", "/app/ingest.py", "--knowledge-root", "/knowledge"]

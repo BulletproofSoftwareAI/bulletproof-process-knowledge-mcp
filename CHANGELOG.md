@@ -5,6 +5,12 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
+## Unreleased
+
+### Changed
+
+- **New briefing and slide deck.** They describe 1.0.9 (before: 1.0.6). The video is still the one for 1.0.6.
+
 ## 1.0.9 — 2026-12-19
 
 One runtime dependency changed; no tool behaviour changed.

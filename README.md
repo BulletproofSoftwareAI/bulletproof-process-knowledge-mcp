@@ -4,7 +4,7 @@ MCP server exposing the `process_knowledge` Qdrant collection through three tool
 
 ![bulletproof-process-knowledge-mcp — overview](docs/media/infographic.png)
 
-> Deep-dive docs live in [`docs/`](docs/), with the infographic above in [`docs/media/`](docs/media/) (regenerated on 2026-12-17); the slide deck, video overview and briefing report live in [`media/`](media/). Those three describe 1.0.6 as shipped in Bulletproof suite v1.0.0 (2026-11-28) and are not regenerated each release: where they differ from `docs/`, `docs/` is current.
+> Deep-dive docs live in [`docs/`](docs/), with the infographic above in [`docs/media/`](docs/media/) (regenerated on 2026-12-17); the slide deck, video overview and briefing report live in [`media/`](media/). The deck and briefing describe 1.0.9, the video still describes 1.0.6. They are not regenerated each release: where they differ from `docs/`, `docs/` is current.
 
 | Tool | Purpose |
 |------|---------|

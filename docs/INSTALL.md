@@ -58,6 +58,26 @@ pip install -r requirements.lock.txt   # 55 packages, all pinned, sha256 hash-lo
 
 ## Option B — Docker
 
+With Docker Compose, [`compose.yaml`](../compose.yaml) runs the published image next to its own Qdrant; the
+README has the [commands](../README.md#all-in-docker-no-python-on-the-host).
+
+The `compose.yaml` inside a release tag names the image of the release before it, because an image
+digest exists only after the release. Every release after 1.0.9 therefore attaches
+`bulletproof-process-knowledge-mcp-docker-compose.yml`: the same file, set to exactly that release's
+image. To install one release, check out its tag and put that file in place of `compose.yaml`:
+
+```bash
+v=X.Y.Z   # the release, newer than 1.0.9
+base=https://github.com/BulletproofSoftwareAI/bulletproof-process-knowledge-mcp/releases/download/v$v
+curl -fsSLO "$base/bulletproof-process-knowledge-mcp-docker-compose.yml"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS &&   # macOS: shasum -a 256 -c --ignore-missing
+  mv bulletproof-process-knowledge-mcp-docker-compose.yml compose.yaml &&
+  docker compose up -d qdrant
+```
+
+To build the image yourself:
+
 ```bash
 docker build -t process-knowledge-mcp .
 

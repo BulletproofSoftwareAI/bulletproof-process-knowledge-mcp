@@ -10,6 +10,11 @@ All notable changes to this project are documented here. The project follows
 ### Changed
 
 - **New briefing and slide deck.** They describe 1.0.9 (before: 1.0.6). The video is still the one for 1.0.6.
+- `compose.yaml` starts the 1.0.9 image; in the 1.0.9 tag it still starts 1.0.8. It names the image once, for `server` and `ingest`. An
+  existing Compose install: take the new file; the next `docker compose run` uses the new image.
+- **Each release attaches a compose file that starts exactly that release**,
+  `bulletproof-process-knowledge-mcp-docker-compose.yml`, pinned by digest and listed in the checksum file. The `compose.yaml` inside
+  a tag names the release before it. See docs/INSTALL.md. Nothing to do for an existing install.
 
 ## 1.0.9 — 2026-12-19
 

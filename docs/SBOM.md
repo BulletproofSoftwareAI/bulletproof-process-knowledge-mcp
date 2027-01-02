@@ -1,5 +1,7 @@
 # Software Bill of Materials (SBOM)
 
+> **1.0.10 (2027-01-01):** no dependency changed. The CycloneDX root component version was set to 1.0.10; the component list is the one of 1.0.9.
+>
 > **1.0.9 (2026-12-19):** one dependency changed: `filelock` 4.2.1 → 4.3.0 (its component, purl and wheel sha256 are updated in place). The CycloneDX root component version was set to 1.0.9; the rest of the component list is the 1.0.3 one.
 >
 > **1.0.8 (2026-12-11):** no dependency changed. The CycloneDX root component version was set to 1.0.8; the component list is the 1.0.3 one.

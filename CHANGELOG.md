@@ -5,7 +5,9 @@ All notable changes to this project are documented here. The project follows
 `__version__` in `server.py`, and is reported to MCP clients as
 `serverInfo.version` in the `initialize` response.
 
-## Unreleased
+## 1.0.10 — 2027-01-01
+
+No tool behaviour and no dependency changed.
 
 ### Changed
 

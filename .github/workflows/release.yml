@@ -29,6 +29,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/release.yml
+      - compose.yaml
       - .trivyignore
       - .gitleaks.toml
       - .gitleaksignore
@@ -52,12 +53,14 @@ jobs:
       contents: write   # attach the SBOM and checksums to the release
       packages: write   # push to GHCR
       id-token: write   # keyless cosign signature
-    uses: BulletproofSoftwareAI/.github/.github/workflows/tool-release.yml@be901a5b7bd06d8709684ee7a01068639f49599d # main
+    uses: BulletproofSoftwareAI/.github/.github/workflows/tool-release.yml@61d06401c8a4cc6782d7d96e344b4a95de8eec19 # main
     with:
       image: bulletproof-process-knowledge-mcp
       dockerfile: Dockerfile
       context: .
       platforms: linux/amd64,linux/arm64
+      # Attached as bulletproof-process-knowledge-mcp-docker-compose.yml, set to this release's image.
+      compose_file: compose.yaml
       tag: ${{ github.event.release.tag_name || inputs.tag || '' }}
       # Only a published release, or a dispatch that turns dry_run off, pushes and signs.
       dry_run: ${{ github.event_name != 'release' && (github.event_name != 'workflow_dispatch' || inputs.dry_run) }}

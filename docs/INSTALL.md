@@ -64,14 +64,15 @@ README has the [commands](../README.md#all-in-docker-no-python-on-the-host).
 The `compose.yaml` inside a release tag names the image of the release before it, because an image
 digest exists only after the release. Every release after 1.0.9 therefore attaches
 `bulletproof-process-knowledge-mcp-docker-compose.yml`: the same file, set to exactly that release's
-image. To install one release, check out its tag and put that file in place of `compose.yaml`:
+image. To install one release, check out its tag and put that file in place of `compose.yaml`.
+Set `v` to the release, newer than 1.0.9. On macOS, write `shasum -a 256` for `sha256sum`:
 
 ```bash
-v=X.Y.Z   # the release, newer than 1.0.9
+v=X.Y.Z
 base=https://github.com/BulletproofSoftwareAI/bulletproof-process-knowledge-mcp/releases/download/v$v
 curl -fsSLO "$base/bulletproof-process-knowledge-mcp-docker-compose.yml"
 curl -fsSLO "$base/SHA256SUMS"
-sha256sum -c --ignore-missing SHA256SUMS &&   # macOS: shasum -a 256 -c --ignore-missing
+sha256sum -c --ignore-missing SHA256SUMS &&
   mv bulletproof-process-knowledge-mcp-docker-compose.yml compose.yaml &&
   docker compose up -d qdrant
 ```
